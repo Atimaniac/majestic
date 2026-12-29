@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254">
+  <defs>
+    <linearGradient id="r" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffe9b0"/><stop offset=".25" stop-color="#d9983f"/><stop offset=".5" stop-color="#ffdf9a"/><stop offset=".75" stop-color="#b87426"/><stop offset="1" stop-color="#ffd98a"/></linearGradient>
+    <radialGradient id="s" cx=".55" cy=".45" r=".62"><stop offset="0" stop-color="#0b2f86"/><stop offset=".6" stop-color="#071a52"/><stop offset="1" stop-color="#030a22"/></radialGradient>
+    <linearGradient id="a" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#8a5018"/><stop offset=".45" stop-color="#e9b45f"/><stop offset="1" stop-color="#fff0c4"/></linearGradient>
+    <linearGradient id="b" x1=".7" y1="0" x2=".2" y2="1"><stop offset="0" stop-color="#a4621f"/><stop offset=".6" stop-color="#d99a45"/><stop offset="1" stop-color="#ffe7ad"/></linearGradient>
+    <linearGradient id="c" x1="0" y1="0" x2="1" y2=".35"><stop offset="0" stop-color="#e2a552"/><stop offset=".25" stop-color="#93551a"/><stop offset=".52" stop-color="#ffe9b4"/><stop offset=".78" stop-color="#c98835"/><stop offset="1" stop-color="#f3c676"/></linearGradient>
+    <linearGradient id="l" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#1e6bff"/><stop offset=".6" stop-color="#6cc4ff"/><stop offset="1" stop-color="#1e6bff"/></linearGradient>
+  </defs>
+  <g id="tlo"><ellipse cx="627" cy="602" rx="572" ry="547" fill="url(#s)"/>
+    <path d="M300 850C130 690 120 420 300 250M430 480C560 330 760 220 940 237C990 243 1030 262 1050 280M300 850C420 950 560 975 740 958" fill="none" stroke="url(#l)" stroke-width="12" stroke-linecap="round"/></g>
+  <ellipse id="obrecz" cx="627" cy="602" rx="570" ry="545" fill="none" stroke="url(#r)" stroke-width="30"/>
+  <g id="wstega" stroke-linejoin="round">
+    <path d="M595 530C680 400 850 300 990 295C1060 294 1110 315 1125 350L1112 362C1080 345 1040 345 1010 352C880 380 760 460 690 566Z" fill="url(#a)"/>
+    <path d="M1112 362L1125 350C1165 410 1170 490 1150 570C1130 640 1080 680 985 680C950 678 920 665 900 655C1000 620 1100 500 1112 362Z" fill="url(#b)"/>
+    <path d="M320 858C200 850 110 770 115 680C125 570 240 490 370 490C500 490 590 540 690 567C800 610 880 680 985 680C1080 680 1130 640 1150 570C1130 690 1040 775 930 778C800 775 690 700 560 640C450 595 350 580 270 595C200 615 175 650 175 690C178 760 240 830 320 858Z" fill="url(#c)"/>
+  </g>
+</svg>

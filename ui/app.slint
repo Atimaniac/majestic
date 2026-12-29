@@ -1,0 +1,220 @@
+import { Theme, T, Icon, IconBtn, Field } from "theme.slint";
+import { Start, Item } from "start.slint";
+import { Panel, Prefs, Account } from "panels.slint";
+export { Theme }
+export struct TabInfo { id: int, title: string, icon: image, has-icon: bool, loading: bool, asleep: bool, audio: bool, private: bool }
+
+export component Main inherits Window {
+    title: "Majestic";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 1360px; preferred-height: 860px;
+    min-width: 720px; min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+
+    in property <[TabInfo]> tabs;
+    in property <int> active;
+    in property <string> url;
+    in property <bool> secure;
+    in property <bool> loading;
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in property <bool> starred;
+    in property <bool> shield;
+    in property <string> shield-count;
+    in property <int> logins;
+    in property <bool> show-start: true;
+    in property <bool> fullscreen;
+    in property <bool> maxed;
+    in property <bool> private;
+    in property <string> status;
+    in property <string> memory: "-";
+    in-out property <int> panel;
+    in property <[Item]> bookmarks;
+    in property <[Item]> hints;
+    in property <string> clock;
+    in property <string> date;
+    in property <string> total;
+    in property <string> gpu;
+    in property <int> list-state;
+    in property <Prefs> prefs;
+    in property <Account> account;
+    in property <[Item]> passwords;
+    in property <[Item]> history;
+    in property <[Item]> downloads;
+    in property <string> site;
+    in property <int> pass-total;
+    in property <bool> csv-left;
+    in property <string> lists-info;
+    in property <string> version;
+    out property <int> hint-index: -1;
+
+    callback layout;
+    callback act(string, int);
+    callback go(string);
+    callback typed(string);
+    callback set-pref(string, int);
+    callback filter-passwords(string);
+    callback filter-history(string);
+    callback add-password(string, string);
+    callback create-account(string, string) -> bool;
+    callback key(string, bool, bool, bool) -> bool;
+
+    out property <length> web-x: web.absolute-position.x;
+    out property <length> web-y: web.absolute-position.y;
+    out property <length> web-w: web.width;
+    out property <length> web-h: web.height;
+    out property <length> drag-x: drag.absolute-position.x;
+    out property <length> drag-w: drag.width;
+    out property <length> drag-h: bar.height;
+    // Pisanie w polu zrywa powiązanie tekstu z adresem, więc odświeżamy go sami.
+    changed url => { if !addr.has-focus { addr.text = root.url; } }
+    changed web-x => { layout(); }
+    changed web-y => { layout(); }
+    changed web-w => { layout(); }
+    changed web-h => { layout(); }
+    changed drag-x => { layout(); }
+    changed drag-w => { layout(); }
+
+    public function focus-address() { addr.focus(); addr.select-all(); }
+    public function blur() { scope.focus(); hint-index = -1; }
+
+    scope := FocusScope {
+        capture-key-pressed(e) => { root.key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt) ? accept : reject }
+        VerticalLayout {
+            x: 0; y: 0; width: root.width; height: root.height;
+            bar := Rectangle {
+                height: root.fullscreen ? 0px : 38px; visible: !root.fullscreen; clip: true;
+                background: Theme.panel;
+                HorizontalLayout {
+                    Rectangle { width: 48px; Image { source: @image-url("../assets/logo.png"); x: 13px; width: 24px; height: 24px; } }
+                    for t in root.tabs : Rectangle {
+                        property <bool> cur: t.id == root.active;
+                        width: max(46px, min(210px, (root.width - 330px) / root.tabs.length));
+                        background: transparent;
+                        accessible-role: tab; accessible-label: t.title; accessible-action-default => { root.act("tab", t.id); }
+                        Rectangle { x: 2px; y: 5px; width: parent.width - 4px; height: parent.height - 9px; border-radius: 10px; background: cur ? Theme.raised : ta.has-hover ? Theme.glow : transparent; border-width: cur ? 1px : 0px; border-color: Theme.faint;
+                            if cur : Rectangle { y: parent.height - 2px; width: 26px; height: 2px; border-radius: 1px; background: Theme.accent; } }
+                        ta := TouchArea {
+                            clicked => { root.act("tab", t.id); }
+                            pointer-event(e) => { if e.button == PointerEventButton.middle && e.kind == PointerEventKind.up { root.act("tab-close", t.id); } }
+                        }
+                        if t.has-icon && !t.loading : Image { x: 14px; width: 16px; height: 16px; source: t.icon; opacity: t.asleep ? 0.4 : 1; }
+                        if !t.has-icon || t.loading : Icon { x: 14px; width: 16px; text: t.loading ? "\u{e895}" : t.private ? "\u{e727}" : "\u{e774}"; opacity: t.asleep ? 0.4 : 0.9; }
+                        T { x: 38px; width: max(0px, parent.width - (t.audio ? 88px : 70px)); text: t.title; opacity: t.asleep ? 0.45 : cur ? 1 : 0.75; }
+                        if t.audio : Icon { x: parent.width - 46px; width: 16px; text: "\u{e767}"; font-size: 12px; }
+                        if cur || ta.has-hover || cl.has-hover : Rectangle { x: parent.width - 28px; y: 9px; width: 20px; height: 20px; border-radius: 6px; background: cl.has-hover ? Theme.faint : transparent; Icon { text: "\u{e711}"; font-size: 10px; } }
+                        cl := TouchArea { x: parent.width - 28px; y: 9px; width: 20px; height: 20px; clicked => { root.act("tab-close", t.id); } }
+                    }
+                    VerticalLayout { alignment: center; padding-left: 4px; IconBtn { icon: "\u{e710}"; label: "Nowa karta"; clicked => { root.act("new", 0); } } }
+                    drag := Rectangle { horizontal-stretch: 1; }
+                    IconBtn { width: 46px; height: 38px; border-radius: 0px; size: 10px; icon: "\u{e921}"; label: "Minimalizuj"; clicked => { root.act("min", 0); } }
+                    IconBtn { width: 46px; height: 38px; border-radius: 0px; size: 10px; icon: root.maxed ? "\u{e923}" : "\u{e922}"; label: "Maksymalizuj"; clicked => { root.act("max", 0); } }
+                    IconBtn { width: 46px; height: 38px; border-radius: 0px; size: 10px; icon: "\u{e8bb}"; label: "Zamknij"; hover: Theme.warn; clicked => { root.act("quit", 0); } }
+                }
+            }
+            if !root.fullscreen : Rectangle { height: 1px; background: Theme.faint; }
+            tools := Rectangle {
+                height: root.fullscreen ? 0px : 44px; visible: !root.fullscreen; clip: true;
+                background: Theme.bg;
+                HorizontalLayout {
+                    padding: 7px; padding-left: 10px; padding-right: 10px; spacing: 3px;
+                    IconBtn { icon: "\u{e72b}"; label: "Wstecz"; enabled: root.can-back; clicked => { root.act("back", 0); } }
+                    IconBtn { icon: "\u{e72a}"; label: "Dalej"; enabled: root.can-forward; clicked => { root.act("forward", 0); } }
+                    IconBtn { icon: root.loading ? "\u{e711}" : "\u{e72c}"; label: root.loading ? "Zatrzymaj" : "Odśwież"; enabled: !root.show-start; clicked => { root.act(root.loading ? "stop" : "reload", 0); } }
+                    IconBtn { icon: "\u{e80f}"; label: "Strona startowa"; clicked => { root.act("home", 0); } }
+                    Rectangle { width: 4px; }
+                    Rectangle {
+                        horizontal-stretch: 1; border-radius: 15px; border-width: 1px; border-color: addr.has-focus ? Theme.accent : Theme.faint; background: Theme.panel; clip: true;
+                        Icon { x: 13px; width: 16px; font-size: 12px; text: root.show-start ? "\u{e721}" : root.secure ? "\u{e72e}" : "\u{e7ba}"; color: root.secure || root.show-start ? Theme.accent : Theme.warn; }
+                        if addr.text == "" : T { x: 36px; width: parent.width - 46px; text: "Szukaj albo wpisz adres"; color: Theme.dim; opacity: 0.7; }
+                        addr := TextInput {
+                            x: 36px; width: parent.width - 46px;
+                            text: root.url;
+                            color: Theme.fg; font-family: Theme.font; font-size: 14px; single-line: true; vertical-alignment: center;
+                            selection-background-color: Theme.accent; selection-foreground-color: Theme.bg;
+                            accessible-label: "Pasek adresu";
+                            edited => { root.hint-index = -1; root.typed(self.text); }
+                            changed has-focus => { if !self.has-focus { self.text = root.url; } }
+                            key-pressed(e) => {
+                                if e.text == Key.DownArrow || e.text == Key.Tab { root.hint-index = root.hints.length == 0 ? -1 : mod(root.hint-index + 1, root.hints.length); return accept; }
+                                if e.text == Key.UpArrow { root.hint-index = max(-1, root.hint-index - 1); return accept; }
+                                if e.text == Key.Escape { self.text = root.url; root.typed(""); root.act("web-focus", 0); return accept; }
+                                reject
+                            }
+                            accepted => {
+                                if root.hint-index >= 0 && root.hint-index < root.hints.length { root.go(root.hints[root.hint-index].b); } else { root.go(self.text); }
+                                root.hint-index = -1;
+                            }
+                        }
+                    }
+                    Rectangle { width: 4px; }
+                    Rectangle {
+                        width: 74px; border-radius: 15px; border-width: 1px; border-color: root.shield ? Theme.accent.with-alpha(0.45) : Theme.faint; background: sa.has-hover ? Theme.faint : root.shield ? Theme.accent.with-alpha(0.12) : transparent;
+                        accessible-role: button; accessible-label: "Osłona na tej stronie"; accessible-action-default => { root.act("shield", 0); }
+                        Icon { x: 10px; width: 16px; text: "\u{ea18}"; color: root.shield ? Theme.accent : Theme.dim; opacity: root.shield ? 1 : 0.4; }
+                        T { x: 28px; width: 40px; text: root.shield ? root.shield-count : "wył."; font-size: 12px; horizontal-alignment: center; }
+                        sa := TouchArea { mouse-cursor: pointer; clicked => { root.act("shield", 0); } }
+                    }
+                    if root.logins > 0 : IconBtn { on: true; icon: "\u{e8d7}"; label: "Wypełnij login"; clicked => { root.act("fill", 0); } }
+                    IconBtn { icon: root.starred ? "\u{e735}" : "\u{e734}"; label: "Zakładka"; enabled: !root.show-start; clicked => { root.act("star", 0); } }
+                    IconBtn { icon: "\u{e896}"; label: "Pobrane"; on: root.panel == 3; clicked => { root.act("panel", 3); } }
+                    IconBtn { icon: "\u{e81c}"; label: "Historia"; on: root.panel == 4; clicked => { root.act("panel", 4); } }
+                    IconBtn { icon: "\u{e72e}"; label: "Sejf haseł"; on: root.panel == 2; clicked => { root.act("panel", 2); } }
+                    IconBtn { icon: "\u{e77b}"; label: "Konto Majestic"; on: root.panel == 5; clicked => { root.act("panel", 5); } }
+                    IconBtn { icon: "\u{e713}"; label: "Ustawienia"; on: root.panel == 1; clicked => { root.act("panel", 1); } }
+                }
+            }
+            strip := Rectangle {
+                height: root.fullscreen || (root.show-start && root.hints.length == 0) ? 0px : 28px; visible: self.height > 0px; clip: true;
+                background: Theme.bg;
+                HorizontalLayout {
+                    alignment: start; padding-left: 10px; spacing: 4px;
+                    for b[i] in root.hints.length > 0 ? root.hints : root.bookmarks : Rectangle {
+                        property <bool> hint: root.hints.length > 0;
+                        width: min(hint ? 300px : 170px, bt.preferred-width + 20px);
+                        background: (hint && i == root.hint-index) || ba.has-hover ? Theme.faint : hint ? Theme.glow : transparent; border-radius: 8px; height: 24px;
+                        accessible-role: button; accessible-label: b.a; accessible-action-default => { root.go(b.b); }
+                        bt := T { x: 10px; width: parent.width - 20px; text: b.a; font-size: 12px; color: (parent.hint && i == root.hint-index) || ba.has-hover ? Theme.fg : Theme.dim; }
+                        ba := TouchArea { mouse-cursor: pointer; clicked => { root.go(b.b); } }
+                    }
+                }
+            }
+            if !root.fullscreen : Rectangle { height: 1px; background: root.loading ? Theme.accent : Theme.faint; }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                web := Rectangle {
+                    horizontal-stretch: 1; background: Theme.bg;
+                    if root.show-start : Start {
+                        dials: root.bookmarks; clock: root.clock; date: root.date; user: root.account.nick; blocked: root.total; memory: root.memory; gpu: root.gpu; private: root.private; list-state: root.list-state;
+                        go(u) => { root.go(u); }
+                    }
+                    if !root.show-start : T { text: "..."; horizontal-alignment: center; }
+                }
+                if root.panel != 0 && !root.fullscreen : Panel {
+                    width: 390px; kind: root.panel;
+                    prefs: root.prefs; account: root.account; passwords: root.passwords; history: root.history; downloads: root.downloads;
+                    site: root.site; pass-total: root.pass-total; csv-left: root.csv-left; lists-info: root.lists-info; version: root.version;
+                    close => { root.act("panel", 0); }
+                    set-pref(k, v) => { root.set-pref(k, v); }
+                    act(a, i) => { root.act(a, i); }
+                    go(u) => { root.go(u); }
+                    filter-passwords(s) => { root.filter-passwords(s); }
+                    filter-history(s) => { root.filter-history(s); }
+                    add-password(u, p) => { root.add-password(u, p); }
+                    create-account(n, p) => { root.create-account(n, p) }
+                }
+            }
+            if !root.fullscreen : Rectangle {
+                height: 24px; background: Theme.panel;
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 18px;
+                    T { text: root.status; font-size: 11px; color: Theme.dim; horizontal-stretch: 1; }
+                    T { text: "RAM " + root.memory; font-size: 11px; color: Theme.dim; }
+                    T { text: "GPU " + root.gpu; font-size: 11px; color: Theme.dim; }
+                    T { text: root.clock; font-size: 11px; }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,228 @@
+diff --git a/Libraries/LibWebView/ViewImplementation.cpp b/Libraries/LibWebView/ViewImplementation.cpp
+index 2c6d66fc..4db061ae 100644
+--- a/Libraries/LibWebView/ViewImplementation.cpp
++++ b/Libraries/LibWebView/ViewImplementation.cpp
+@@ -3699,6 +3699,11 @@ ContentBlockingSnapshot ViewImplementation::content_blocking_snapshot() const
+ 
+ void ViewImplementation::debug_request(ByteString const& request, ByteString const& argument)
+ {
++    // Majestic: wypełnianie haseł.
++    if (request == "majestic-js"sv) {
++        run_javascript(String::from_utf8_with_replacement_character(argument));
++        return;
++    }
+     if (request == "dump-session-history"sv)
+         dump_session_history("debug-request"sv, SessionHistoryDumpMode::Always);
+     if (request == "dump-site-isolation-process-tree"sv) {
+diff --git a/Services/RequestServer/Rust/src/aia.rs b/Services/RequestServer/Rust/src/aia.rs
+index db31bfbc..e84fa611 100644
+--- a/Services/RequestServer/Rust/src/aia.rs
++++ b/Services/RequestServer/Rust/src/aia.rs
+@@ -347,6 +347,20 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
+         return false;
+     }
+ 
++    // OpenSSL only knows the roots that Windows has already put in its stores. If an unknown root is all that is wrong,
++    // Windows decides, as it can fetch the root. Every other error still refuses the certificate.
++    #[cfg(windows)]
++    {
++        let unknown_root = Requests_CertificateError::UNKNOWN_ISSUER.union(Requests_CertificateError::SELF_SIGNED);
++        if !failure.errors.is_none() && failure.errors.difference(unknown_root).is_none() && leaf.names_a_host() {
++            let intermediates: Vec<CertificateRef<'_>> = context.untrusted().iter().collect();
++            if crate::system_trust_verdict_windows::is_trusted_by_system(leaf, &intermediates, &collector.host) {
++                context.set_error(X509_V_OK);
++                return true;
++            }
++        }
++    }
++
+     let fingerprint = leaf.fingerprint();
+     if fingerprint.is_empty() {
+         return false;
+diff --git a/Services/RequestServer/Rust/src/lib.rs b/Services/RequestServer/Rust/src/lib.rs
+index 40ade028..40a96565 100644
+--- a/Services/RequestServer/Rust/src/lib.rs
++++ b/Services/RequestServer/Rust/src/lib.rs
+@@ -39,6 +39,8 @@ mod stats_log;
+ #[cfg(target_os = "macos")]
+ mod system_trust_macos;
+ #[cfg(windows)]
++mod system_trust_verdict_windows;
++#[cfg(windows)]
+ mod system_trust_windows;
+ mod tls;
+ 
+diff --git a/Services/RequestServer/Rust/src/openssl.rs b/Services/RequestServer/Rust/src/openssl.rs
+index 2fc64fe3..d1d260a2 100644
+--- a/Services/RequestServer/Rust/src/openssl.rs
++++ b/Services/RequestServer/Rust/src/openssl.rs
+@@ -216,7 +216,7 @@ impl CertificateRef<'_> {
+     }
+ 
+     /// The certificate's DER encoding.
+-    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", windows))]
+     pub fn to_der(self) -> Option<Vec<u8>> {
+         let mut der = std::ptr::null_mut();
+         // SAFETY: The certificate is alive, and is encoded into memory that OpenSSL allocates and that is freed here,
+@@ -424,7 +424,7 @@ impl VerificationContext<'_> {
+     }
+ 
+     /// The certificates that the verification may build its chain with, but that it does not trust.
+-    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", windows))]
+     pub fn untrusted(&self) -> CertificateStack<'_> {
+         // SAFETY: The context is alive, and its untrusted certificates stay as they are while it is borrowed.
+         unsafe { CertificateStack::from_ptr(X509_STORE_CTX_get0_untrusted(self.as_ptr())) }
+diff --git a/Services/RequestServer/Rust/src/openssl_sys.rs b/Services/RequestServer/Rust/src/openssl_sys.rs
+index 1b94d3dd..6cf1c0f6 100644
+--- a/Services/RequestServer/Rust/src/openssl_sys.rs
++++ b/Services/RequestServer/Rust/src/openssl_sys.rs
+@@ -240,10 +240,14 @@ unsafe extern "C" {
+ }
+ 
+ // Used only by the macOS system trust support.
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", windows))]
+ unsafe extern "C" {
+     pub fn i2d_X509(certificate: *const X509, output: *mut *mut c_uchar) -> c_int;
+     pub fn CRYPTO_free(memory: *mut c_void, file: *const c_char, line: c_int);
++}
++
++#[cfg(target_os = "macos")]
++unsafe extern "C" {
+     pub fn X509_cmp_current_time(time: *const ASN1_TIME) -> c_int;
+     pub fn X509_get0_notBefore(certificate: *const X509) -> *const ASN1_TIME;
+     pub fn X509_get0_notAfter(certificate: *const X509) -> *const ASN1_TIME;
+diff --git a/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs b/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs
+new file mode 100644
+index 00000000..b78b6ed1
+--- /dev/null
++++ b/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs
+@@ -0,0 +1,110 @@
++//! Asks Windows about a chain whose root OpenSSL doesn't know. Windows only adds a root of its trust list to its stores
++//! once something asks about a certificate that needs it, so reading the stores misses the roots nobody needed yet.
++
++use core::ffi::c_void;
++
++use windows_sys::Win32::Security::Cryptography::{
++    AUTHTYPE_SERVER, CERT_CHAIN_PARA, CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
++    CERT_CONTEXT, CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY, CERT_USAGE_MATCH, CTL_USAGE,
++    CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateContext, CertFreeCertificateChain,
++    CertFreeCertificateContext, CertGetCertificateChain, CertOpenStore, CertVerifyCertificateChainPolicy,
++    HTTPSPolicyCallbackData, USAGE_MATCH_TYPE_OR, X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
++};
++
++use crate::openssl::CertificateRef;
++
++const ROOT_DOWNLOAD_TIMEOUT_MILLISECONDS: u32 = 5000;
++
++/// Whether Windows trusts the chain to identify the server with this name. Any failure to find out counts as a no.
++pub fn is_trusted_by_system(leaf: CertificateRef<'_>, intermediates: &[CertificateRef<'_>], host: &str) -> bool {
++    let Some(leaf) = leaf.to_der() else {
++        return false;
++    };
++    let mut host: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
++    if host.len() == 1 {
++        return false;
++    }
++
++    // SAFETY: Every encoding is as long as it says and is copied by the system. The parameters outlive the calls that
++    //         read them, and everything that the system created is freed once, after its last use.
++    unsafe {
++        let certificate = CertCreateCertificateContext(X509_ASN_ENCODING, leaf.as_ptr(), leaf.len() as u32);
++        if certificate.is_null() {
++            return false;
++        }
++        let store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, std::ptr::null());
++        if !store.is_null() {
++            for der in intermediates.iter().filter_map(|intermediate| intermediate.to_der()) {
++                CertAddEncodedCertificateToStore(
++                    store,
++                    X509_ASN_ENCODING,
++                    der.as_ptr(),
++                    der.len() as u32,
++                    CERT_STORE_ADD_ALWAYS,
++                    std::ptr::null_mut(),
++                );
++            }
++        }
++        let is_trusted = is_chain_trusted(certificate, store, &mut host);
++        if !store.is_null() {
++            CertCloseStore(store, 0);
++        }
++        CertFreeCertificateContext(certificate);
++        is_trusted
++    }
++}
++
++/// # Safety
++/// `certificate` must be a live certificate, `store` null or a live store, and `host` must end with a NUL.
++unsafe fn is_chain_trusted(certificate: *const CERT_CONTEXT, store: *mut c_void, host: &mut [u16]) -> bool {
++    let mut usages = [szOID_PKIX_KP_SERVER_AUTH.cast_mut()];
++    let parameters = CERT_CHAIN_PARA {
++        cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
++        RequestedUsage: CERT_USAGE_MATCH {
++            dwType: USAGE_MATCH_TYPE_OR,
++            Usage: CTL_USAGE {
++                cUsageIdentifier: 1,
++                rgpszUsageIdentifier: usages.as_mut_ptr(),
++            },
++        },
++        dwUrlRetrievalTimeout: ROOT_DOWNLOAD_TIMEOUT_MILLISECONDS,
++        ..Default::default()
++    };
++    let mut chain = std::ptr::null_mut();
++    // SAFETY: The caller gave live handles, and the rest are locals that outlive the calls.
++    unsafe {
++        if CertGetCertificateChain(
++            std::ptr::null_mut(),
++            certificate,
++            std::ptr::null(),
++            store,
++            &raw const parameters,
++            0,
++            std::ptr::null(),
++            &raw mut chain,
++        ) == 0
++        {
++            return false;
++        }
++
++        let mut server = HTTPSPolicyCallbackData {
++            dwAuthType: AUTHTYPE_SERVER,
++            pwszServerName: host.as_mut_ptr(),
++            ..Default::default()
++        };
++        server.Anonymous.cbSize = size_of::<HTTPSPolicyCallbackData>() as u32;
++        let policy = CERT_CHAIN_POLICY_PARA {
++            cbSize: size_of::<CERT_CHAIN_POLICY_PARA>() as u32,
++            dwFlags: 0,
++            pvExtraPolicyPara: (&raw mut server).cast(),
++        };
++        let mut status = CERT_CHAIN_POLICY_STATUS {
++            cbSize: size_of::<CERT_CHAIN_POLICY_STATUS>() as u32,
++            ..Default::default()
++        };
++        let was_checked =
++            CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &raw const policy, &raw mut status) != 0;
++        CertFreeCertificateChain(chain);
++        was_checked && status.dwError == 0
++    }
++}
+diff --git a/UI/CMakeLists.txt b/UI/CMakeLists.txt
+index 62822d11..d4c55bc3 100644
+--- a/UI/CMakeLists.txt
++++ b/UI/CMakeLists.txt
+@@ -244,6 +244,11 @@ if (WIN32)
+     list(APPEND run_environment "LADYBIRD_ATTACH_CONSOLE=1")
+ endif()
+ 
++# Majestic
++if (WIN32 AND DEFINED ENV{MAJESTIC_SILNIK})
++    add_subdirectory("$ENV{MAJESTIC_SILNIK}" majestic)
++endif()
++
+ add_custom_target(run
+     COMMAND "${CMAKE_COMMAND}" -E env ${run_environment} "$<TARGET_FILE:ladybird>" $ENV{LAGOM_ARGS}
+     USES_TERMINAL

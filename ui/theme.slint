@@ -1,0 +1,134 @@
+// Motyw Majestic: głęboki granat, metaliczny akcent, cienka geometria.
+export global Theme {
+    in-out property <int> tint: 0;
+    out property <color> accent: tint == 1 ? #9d8cff : tint == 2 ? #6fd3ff : tint == 3 ? #d5dbe6 : #e8c582;
+    out property <color> accent2: tint == 1 ? #ff9ad5 : tint == 2 ? #7a9bff : tint == 3 ? #8f9bb0 : #b98a4a;
+    out property <color> fg: #eceff7;
+    out property <color> dim: #98a2b8;
+    out property <color> faint: #ffffff16;
+    out property <color> glow: #ffffff0a;
+    out property <color> bg: tint == 1 ? #0c0a18 : tint == 2 ? #071019 : tint == 3 ? #0c0e12 : #090c15;
+    out property <color> panel: tint == 1 ? #141126 : tint == 2 ? #0d1925 : tint == 3 ? #14171d : #101524;
+    out property <color> raised: tint == 1 ? #1f1a38 : tint == 2 ? #152636 : tint == 3 ? #1e232c : #1a2136;
+    out property <brush> metal: @linear-gradient(120deg, accent 0%, accent.brighter(0.25) 45%, accent2 100%);
+    out property <color> warn: #ff7d6b;
+    out property <string> font: "Segoe UI Variable Text";
+    out property <string> display: "Segoe UI Variable Display";
+    out property <string> icons: "Segoe Fluent Icons";
+}
+
+export component T inherits Text {
+    color: Theme.fg;
+    font-family: Theme.font;
+    font-size: 13px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Icon inherits Text {
+    color: Theme.fg;
+    font-family: Theme.icons;
+    font-size: 14px;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
+export component IconBtn inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <length> size: 14px;
+    in property <color> hover: Theme.faint;
+    callback clicked;
+    width: 34px;
+    height: 30px;
+    border-radius: 9px;
+    background: ta.has-hover && enabled ? root.hover : on ? Theme.accent.with-alpha(0.16) : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { if enabled { clicked(); } }
+    Icon { text: root.icon; font-size: root.size; color: root.on ? Theme.accent : Theme.fg; opacity: root.enabled ? 0.9 : 0.28; }
+    ta := TouchArea { mouse-cursor: root.enabled ? pointer : default; clicked => { if root.enabled { root.clicked(); } } }
+}
+
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> danger;
+    in property <bool> primary;
+    callback clicked;
+    height: 36px;
+    min-width: t.preferred-width + 28px;
+    border-radius: 10px;
+    opacity: enabled ? 1 : 0.4;
+    background: primary ? Theme.metal : danger ? Theme.warn.with-alpha(ta.has-hover ? 0.28 : 0.14) : ta.has-hover ? Theme.faint : Theme.glow;
+    border-width: primary ? 0px : 1px;
+    border-color: danger ? Theme.warn.with-alpha(0.4) : Theme.faint;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { if enabled { clicked(); } }
+    t := T { text: root.text; horizontal-alignment: center; font-weight: 600; color: root.primary ? Theme.bg : root.danger ? Theme.warn : Theme.fg; }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { if root.enabled { root.clicked(); } } }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text <=> i.text;
+    in property <string> hint;
+    in property <bool> secret;
+    in property <length> size: 13px;
+    out property <bool> has-focus: i.has-focus;
+    callback accepted;
+    callback edited;
+    height: 36px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: i.has-focus ? Theme.accent : Theme.faint;
+    background: Theme.glow;
+    clip: true;
+    if i.text == "" : T { x: 12px; width: parent.width - 24px; text: root.hint; color: Theme.dim; font-size: root.size; }
+    i := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        color: Theme.fg;
+        font-family: Theme.font;
+        font-size: root.size;
+        single-line: true;
+        vertical-alignment: center;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.bg;
+        text-cursor-width: 1px;
+        input-type: root.secret ? InputType.password : InputType.text;
+        accessible-label: root.hint;
+        accepted => { root.accepted(); }
+        edited => { root.edited(); }
+    }
+}
+
+export component Check inherits Rectangle {
+    in property <string> text;
+    in property <string> note;
+    in property <bool> on;
+    callback toggled;
+    height: note == "" ? 38px : 50px;
+    border-radius: 10px;
+    background: ta.has-hover ? Theme.glow : transparent;
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-checked: on;
+    accessible-action-default => { toggled(); }
+    T { x: 8px; y: root.note == "" ? 9px : 7px; width: parent.width - 66px; height: 20px; text: root.text; }
+    if root.note != "" : T { x: 8px; y: 27px; width: parent.width - 66px; height: 16px; text: root.note; color: Theme.dim; font-size: 11px; }
+    Rectangle {
+        x: parent.width - 48px; width: 40px; height: 22px; border-radius: 11px;
+        background: root.on ? Theme.accent : Theme.faint;
+        Rectangle { x: root.on ? 21px : 3px; width: 16px; height: 16px; border-radius: 8px; background: root.on ? Theme.bg : Theme.dim; animate x { duration: 120ms; easing: ease-out; } }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
+}
+
+export component Head inherits Rectangle {
+    in property <string> text;
+    height: 30px;
+    T { x: 2px; y: 10px; height: 18px; text: root.text; font-weight: 600; font-size: 12px; color: Theme.accent; }
+}

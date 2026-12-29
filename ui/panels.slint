@@ -1,0 +1,197 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme, T, Icon, IconBtn, Btn, Field, Check, Head } from "theme.slint";
+import { Item } from "start.slint";
+
+export struct Prefs { tint: int, search: int, ads: bool, cookies: bool, gpu: bool, sleep: int, restore: bool, dark: bool }
+export struct Account { exists: bool, nick: string, email: string, linked: bool, client: bool, passwords: bool, history: bool, last: string, busy: bool }
+
+component Pick inherits HorizontalLayout {
+    in property <[string]> options;
+    in property <int> index;
+    callback picked(int);
+    spacing: 6px;
+    for o[i] in options : Rectangle {
+        height: 32px; horizontal-stretch: 1; border-radius: 9px;
+        border-width: 1px; border-color: i == root.index ? Theme.accent : Theme.faint;
+        background: i == root.index ? Theme.accent : ta.has-hover ? Theme.faint : transparent;
+        accessible-role: button; accessible-label: o; accessible-action-default => { root.picked(i); }
+        T { text: o; horizontal-alignment: center; font-size: 12px; color: i == root.index ? Theme.bg : Theme.fg; }
+        ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(i); } }
+    }
+}
+
+component Note inherits T { wrap: word-wrap; overflow: clip; font-size: 12px; color: Theme.dim; vertical-alignment: top; }
+
+export component Panel inherits Rectangle {
+    in property <int> kind;
+    in property <Prefs> prefs;
+    in property <Account> account;
+    in property <[Item]> passwords;
+    in property <[Item]> history;
+    in property <[Item]> downloads;
+    in property <string> site;
+    in property <int> pass-total;
+    in property <bool> csv-left;
+    in property <string> lists-info;
+    in property <string> version;
+    callback close;
+    callback set-pref(string, int);
+    callback act(string, int);
+    callback go(string);
+    callback filter-passwords(string);
+    callback filter-history(string);
+    callback add-password(string, string);
+    callback create-account(string, string) -> bool;
+    background: Theme.panel;
+    clip: true;
+    Rectangle { x: 0; width: 1px; background: Theme.faint; }
+
+    VerticalLayout {
+        padding: 18px; spacing: 10px;
+        HorizontalLayout {
+            height: 30px;
+            T { text: root.kind == 1 ? "Ustawienia" : root.kind == 2 ? "Sejf haseł" : root.kind == 3 ? "Pobrane" : root.kind == 4 ? "Historia" : "Konto Majestic"; font-family: Theme.display; font-size: 22px; font-weight: 300; horizontal-stretch: 1; }
+            IconBtn { icon: "\u{e711}"; label: "Zamknij panel"; clicked => { root.close(); } }
+        }
+
+        if root.kind == 1 : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-right: 14px; spacing: 10px; alignment: start;
+                Head { text: "Kolor akcentu"; }
+                Pick { options: ["Złoto", "Ametyst", "Lód", "Platyna"]; index: root.prefs.tint; picked(i) => { root.set-pref("tint", i); } }
+                Head { text: "Wyszukiwarka"; }
+                Pick { options: ["Google", "Brave", "DuckDuckGo", "Bing"]; index: root.prefs.search; picked(i) => { root.set-pref("search", i); } }
+                Head { text: "Osłona"; }
+                Check { text: "Blokuj reklamy i śledzenie"; note: "Silnik i listy używane przez Brave"; on: root.prefs.ads; toggled => { root.set-pref("ads", self.on ? 0 : 1); } }
+                Check { text: "Ukrywaj okna o ciasteczkach"; note: "Zmiana przeładuje listy"; on: root.prefs.cookies; toggled => { root.set-pref("cookies", self.on ? 0 : 1); } }
+                Note { text: root.lists-info; }
+                Btn { text: "Odśwież listy teraz"; clicked => { root.act("lists", 0); } }
+                Head { text: "Wydajność"; }
+                Check { text: "Przyspieszanie kartą graficzną"; note: "Działa po ponownym uruchomieniu"; on: root.prefs.gpu; toggled => { root.set-pref("gpu", self.on ? 0 : 1); } }
+                T { text: "Usypiaj karty w tle po:"; height: 20px; }
+                Pick { options: ["1 min", "5 min", "15 min", "Nigdy"]; index: root.prefs.sleep; picked(i) => { root.set-pref("sleep", i); } }
+                Btn { text: "Sprawdź kartę graficzną"; clicked => { root.go("about:support"); } }
+                Head { text: "Start i strony"; }
+                Check { text: "Przywracaj karty po uruchomieniu"; on: root.prefs.restore; toggled => { root.set-pref("restore", self.on ? 0 : 1); } }
+                Check { text: "Proś strony o ciemny wygląd"; on: root.prefs.dark; toggled => { root.set-pref("dark", self.on ? 0 : 1); } }
+                Head { text: "O programie"; }
+                Note { text: root.version; }
+            }
+        }
+
+        if root.kind == 2 : VerticalLayout {
+            vertical-stretch: 1; spacing: 10px;
+            HorizontalLayout { spacing: 8px;
+                Btn { primary: true; text: "Importuj z Edge"; horizontal-stretch: 1; clicked => { root.act("import", 0); } }
+                Btn { text: "Jak?"; clicked => { help.visible = !help.visible; } }
+            }
+            help := Rectangle {
+                visible: root.pass-total == 0; height: self.visible ? hl.preferred-height : 0px; background: Theme.glow; border-radius: 10px;
+                hl := VerticalLayout { padding: 10px;
+                    Note { text: "1. W Edge otwórz edge://settings/autofill/passwords\n2. Menu przy liście haseł > Eksportuj hasła\n3. Zapisz plik CSV i wybierz go tutaj\n4. Potem usuń plik CSV, bo hasła są w nim jawne"; }
+                }
+            }
+            if root.csv-left : Btn { text: "Usuń plik CSV z jawnymi hasłami"; danger: true; clicked => { root.act("csv-del", 0); } }
+            Field { hint: "Szukaj (" + root.pass-total + ")"; edited => { root.filter-passwords(self.text); } }
+            ListView {
+                vertical-stretch: 1;
+                for p in root.passwords : Rectangle {
+                    height: 50px;
+                    border-radius: 10px; background: pa.has-hover ? Theme.glow : transparent;
+                    pa := TouchArea { }
+                    T { x: 10px; y: 6px; width: parent.width - 122px; height: 18px; text: p.a; }
+                    T { x: 10px; y: 26px; width: parent.width - 122px; height: 16px; text: p.b; color: Theme.dim; font-size: 11px; }
+                    HorizontalLayout { x: parent.width - 112px; y: 10px; width: 102px; height: 30px;
+                        IconBtn { icon: "\u{e77b}"; label: "Kopiuj login"; clicked => { root.act("copy-user", p.id); } }
+                        IconBtn { icon: "\u{e8d7}"; label: "Kopiuj hasło"; clicked => { root.act("copy-pass", p.id); } }
+                        IconBtn { icon: "\u{e74d}"; label: "Usuń wpis"; clicked => { root.act("pass-del", p.id); } }
+                    }
+                }
+            }
+            if root.site != "" : VerticalLayout { spacing: 8px;
+                Head { text: "Dodaj dla tej strony"; }
+                T { text: root.site; height: 18px; color: Theme.dim; }
+                nu := Field { hint: "Login"; }
+                np := Field { hint: "Hasło"; secret: true; }
+                Btn { text: "Zapisz w sejfie"; enabled: np.text != ""; clicked => { root.add-password(nu.text, np.text); nu.text = ""; np.text = ""; } }
+            }
+        }
+
+        if root.kind == 3 : VerticalLayout {
+            vertical-stretch: 1; spacing: 10px;
+            Btn { text: "Otwórz folder Pobrane"; clicked => { root.act("dl-dir", 0); } }
+            if root.downloads.length == 0 : Note { text: "Nic jeszcze nie pobrano w tej sesji."; }
+            ListView {
+                vertical-stretch: 1;
+                for d in root.downloads : Rectangle {
+                    height: 62px;
+                    T { x: 4px; y: 6px; width: parent.width - 50px; height: 18px; text: d.a; }
+                    T { x: 4px; y: 25px; width: parent.width - 50px; height: 16px; text: d.b; color: Theme.dim; font-size: 11px; }
+                    Rectangle { x: 4px; y: 46px; width: parent.width - 20px; height: 4px; border-radius: 2px; background: Theme.faint;
+                        Rectangle { x: 0; width: parent.width * max(0, min(1, d.n)); border-radius: 2px; background: Theme.accent; } }
+                    IconBtn { x: parent.width - 46px; y: 10px; icon: d.c == "run" ? "\u{e711}" : "\u{e8b7}"; label: d.c == "run" ? "Przerwij" : "Pokaż w folderze"; clicked => { root.act(d.c == "run" ? "dl-stop" : "dl-show", d.id); } }
+                }
+            }
+        }
+
+        if root.kind == 4 : VerticalLayout {
+            vertical-stretch: 1; spacing: 10px;
+            Field { hint: "Szukaj w historii"; edited => { root.filter-history(self.text); } }
+            ListView {
+                vertical-stretch: 1;
+                for h in root.history : Rectangle {
+                    height: 44px;
+                    border-radius: 10px; background: ha.has-hover ? Theme.glow : transparent;
+                    T { x: 10px; y: 4px; width: parent.width - 26px; height: 18px; text: h.a; }
+                    T { x: 10px; y: 23px; width: parent.width - 26px; height: 16px; text: h.c + "  " + h.b; color: Theme.dim; font-size: 11px; }
+                    ha := TouchArea { mouse-cursor: pointer; clicked => { root.go(h.b); } }
+                }
+            }
+            Btn { text: "Wyczyść historię Majestic"; danger: true; clicked => { root.act("hist-clear", 0); } }
+        }
+
+        if root.kind == 5 : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-right: 14px; spacing: 10px; alignment: start;
+                if !root.account.exists : VerticalLayout { spacing: 10px;
+                    Note { text: "Konto Majestic trzyma Twoje zakładki, ustawienia, karty i sejf. Kopia trafia na Twój własny Dysk Google zaszyfrowana, więc Google nie odczyta jej treści."; }
+                    an := Field { hint: "Nazwa profilu"; }
+                    ap := Field { hint: "Hasło profilu (min. 10 znaków)"; secret: true; }
+                    a2 := Field { hint: "Powtórz hasło"; secret: true; }
+                    Note { color: Theme.warn; text: "Tego hasła nie da się odzyskać. Bez niego nie otworzysz kopii."; }
+                    Btn { primary: true; text: "Utwórz konto"; enabled: an.text != "" && ap.text.character-count >= 10 && ap.text == a2.text;
+                        clicked => { if root.create-account(an.text, ap.text) { ap.text = ""; a2.text = ""; } } }
+                }
+                if root.account.exists : VerticalLayout { spacing: 10px;
+                    HorizontalLayout { spacing: 14px; height: 64px;
+                        Rectangle { width: 64px; border-radius: 32px; background: Theme.metal; T { text: root.account.nick; font-family: Theme.display; font-size: 28px; horizontal-alignment: center; color: Theme.bg; overflow: clip; } }
+                        VerticalLayout { alignment: center; spacing: 4px;
+                            T { text: root.account.nick; font-size: 20px; font-weight: 700; }
+                            T { text: root.account.linked ? root.account.email : "Google: niepołączone"; color: Theme.dim; font-size: 12px; }
+                        }
+                    }
+                    Head { text: "Google"; }
+                    if !root.account.client : Note { text: "Najpierw wskaż plik klienta OAuth ze swojej konsoli Google Cloud (typ: aplikacja komputerowa). Instrukcja jest w pliku README."; }
+                    if !root.account.linked : HorizontalLayout { spacing: 8px;
+                        Btn { text: root.account.client ? "Zmień plik" : "Wskaż plik JSON"; horizontal-stretch: 1; clicked => { root.act("g-client", 0); } }
+                        Btn { primary: true; text: "Połącz z Google"; horizontal-stretch: 1; enabled: root.account.client && !root.account.busy; clicked => { root.act("g-link", 0); } }
+                    }
+                    if root.account.linked : VerticalLayout { spacing: 10px;
+                        HorizontalLayout { spacing: 8px;
+                            Btn { primary: true; text: "Wyślij kopię"; horizontal-stretch: 1; enabled: !root.account.busy; clicked => { root.act("g-push", 0); } }
+                            Btn { text: "Przywróć"; horizontal-stretch: 1; enabled: !root.account.busy; clicked => { root.act("g-pull", 0); } }
+                        }
+                        Note { text: "Ostatnia kopia: " + root.account.last; }
+                        Btn { text: "Odłącz Google"; danger: true; clicked => { root.act("g-unlink", 0); } }
+                    }
+                    Head { text: "Co wchodzi do kopii"; }
+                    Check { text: "Zakładki, ustawienia i karty"; on: true; }
+                    Check { text: "Hasła z sejfu"; on: root.account.passwords; toggled => { root.set-pref("acc-pass", self.on ? 0 : 1); } }
+                    Check { text: "Historia"; on: root.account.history; toggled => { root.set-pref("acc-hist", self.on ? 0 : 1); } }
+                }
+            }
+        }
+    }
+}

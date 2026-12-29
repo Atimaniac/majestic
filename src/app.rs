@@ -1,0 +1,495 @@
+//! Stan przeglądarki: karty, polecenia i połączenie interfejsu z silnikiem.
+use crate::{Account as UiAccount, Item, Main, Prefs, TabInfo, Theme, ads, store::{self, *}, sync, vault::{self, Vault}, web, win};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
+use windows::Win32::Foundation::{HWND, RECT};
+
+/// `view` to numer strony w silniku; zero, gdy karta jeszcze nie ma strony albo śpi.
+pub struct Tab {
+    pub id: i32, pub view: u64, pub title: String, pub url: String, pub icon: Option<slint::Image>, pub opening: bool,
+    pub loading: bool, pub audio: bool, pub private: bool, pub back: bool, pub fwd: bool, pub blocked: u32, pub used: Instant,
+}
+struct Download { id: i32, path: PathBuf, got: i64, all: i64, state: i32, op: u64 }
+
+pub struct App {
+    ui: Weak<Main>,
+    pub tabs: Vec<Tab>, active: i32, next: i32, closed: Vec<String>, model: Rc<VecModel<TabInfo>>,
+    pub set: Settings, marks: Vec<Bookmark>, history: Vec<Visit>, pub dirty: bool, pub gpu_on: bool,
+    vault: Vault, account: sync::Account, busy: bool, csv: Option<PathBuf>, find_pass: String, find_hist: String,
+    downloads: Vec<Download>, sig: u32, synced: u32, rect: RECT, queued: bool,
+}
+thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
+/// Krótki dostęp do stanu. Wewnątrz nie wolno wołać silnika stron, bo może od razu odpowiedzieć zdarzeniem.
+pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> R { APP.with(|a| f(a.borrow_mut().as_mut().expect("stan"))) }
+fn ui() -> Option<Main> { with(|a| a.ui.upgrade()) }
+
+impl App {
+    pub fn tab(&mut self, id: i32) -> Option<&mut Tab> { self.tabs.iter_mut().find(|t| t.id == id) }
+    fn cur(&self) -> Option<&Tab> { self.tabs.iter().find(|t| t.id == self.active) }
+    pub fn shield(&self, page: &str) -> bool { self.set.ads && !host(page).is_some_and(|h| self.set.shield_off.contains(&h)) }
+    pub fn visit(&mut self, id: i32) {
+        let Some(t) = self.tab(id) else { return };
+        if t.private || !t.url.starts_with("http") { return; }
+        let v = Visit { title: if t.title.is_empty() { t.url.clone() } else { t.title.clone() }, url: t.url.clone(), time: now() };
+        match self.history.last_mut() {
+            Some(l) if l.url == v.url => l.title = v.title,
+            _ => self.history.push(v),
+        }
+        if self.history.len() > 10_000 { self.history.drain(..1000); }
+        self.dirty = true;
+    }
+    fn save(&mut self) {
+        self.dirty = false;
+        store::save("historia.json", &self.history);
+        store::save("ustawienia.json", &self.set);
+        let urls: Vec<&str> = self.tabs.iter().filter(|t| !t.private && !t.url.is_empty()).map(|t| t.url.as_str()).collect();
+        store::save("karty.json", &urls);
+    }
+    fn hints(&self, q: &str) -> Vec<Item> {
+        let q = q.trim().to_lowercase();
+        if q.is_empty() { return vec![]; }
+        let mut seen = std::collections::HashSet::new();
+        let m = self.marks.iter().map(|b| (&b.title, &b.url));
+        let h = self.history.iter().rev().map(|v| (&v.title, &v.url));
+        m.chain(h).filter(|(t, u)| (t.to_lowercase().contains(&q) || u.to_lowercase().contains(&q)) && seen.insert(u.to_string())).take(5).map(|(t, u)| item(0, t, u, "")).collect()
+    }
+}
+fn host(u: &str) -> Option<String> { url::Url::parse(u).ok()?.host_str().map(|h| h.trim_start_matches("www.").to_string()) }
+fn item(id: i32, a: &str, b: &str, c: &str) -> Item { Item { id, a: a.into(), b: b.into(), c: c.into(), n: 0.0 } }
+fn list(v: Vec<Item>) -> ModelRc<Item> { ModelRc::new(VecModel::from(v)) }
+
+/// Z tego, co wpisano, robi adres albo wyszukiwanie.
+pub fn address(s: &str, engine: i32) -> Option<String> {
+    let s = s.trim();
+    if s.is_empty() { return None; }
+    let low = s.to_lowercase();
+    if ["http://", "https://", "file://", "about:", "view-source:"].iter().any(|p| low.starts_with(p)) { return Some(s.into()); }
+    let h = s.split(['/', '?', '#']).next().unwrap_or("");
+    let name = h.rsplit_once(':').filter(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())).map_or(h, |x| x.0);
+    let local = name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::Ipv4Addr>().is_ok();
+    let domain = name.contains('.') && !name.starts_with('.') && !name.ends_with('.') && name.rsplit('.').next().is_some_and(|t| t.len() > 1 && t.chars().all(|c| c.is_alphabetic() || c == '-') || t.starts_with("xn--"));
+    if !s.contains(char::is_whitespace) && (local || domain) && !h.contains('@') { return Some(format!("{}://{s}", if local { "http" } else { "https" })); }
+    let e = ["https://www.google.com/search", "https://search.brave.com/search", "https://duckduckgo.com/", "https://www.bing.com/search"][engine.clamp(0, 3) as usize];
+    url::Url::parse_with_params(e, [("q", s)]).ok().map(Into::into)
+}
+
+pub fn shortcut(k: &str, ctrl: bool, shift: bool, alt: bool) -> Option<(&'static str, i32)> {
+    Some(match (ctrl, shift, alt, k) {
+        (true, false, false, "t") => ("new", 0), (true, true, false, "t") => ("reopen", 0), (true, true, false, "n") => ("private", 0),
+        (true, false, false, "w") => ("close", 0), (true, false, false, "l") | (false, false, true, "d") => ("address", 0),
+        (true, false, false, "r") | (false, false, false, "f5") => ("reload", 0), (true, false, false, "d") => ("star", 0),
+        (true, false, false, "h") => ("panel", 4), (true, false, false, "j") => ("panel", 3),
+        (true, false, false, "tab") => ("cycle", 1), (true, true, false, "tab") => ("cycle", -1),
+        (false, false, false, "f11") => ("full", 0), (false, false, true, "left") => ("back", 0), (false, false, true, "right") => ("forward", 0),
+        (true, false, false, d) if d.len() == 1 && ("1"..="9").contains(&d) => ("nth", d.parse().unwrap_or(1)),
+        _ => return None,
+    })
+}
+
+pub fn note(s: &str) {
+    let s = s.to_string();
+    if let Some(u) = ui() { u.set_status(s.clone().into()); }
+    let w = with(|a| a.ui.clone());
+    Timer::single_shot(Duration::from_secs(8), move || if let Some(u) = w.upgrade() && u.get_status() == s.as_str() { u.set_status("".into()); });
+}
+pub fn status(s: &str) { if let Some(u) = ui() { u.set_status(s.into()); } }
+
+pub fn new_tab(url: &str, private: bool, go: bool) -> i32 {
+    let id = with(|a| {
+        a.next += 1;
+        let t = Tab { id: a.next, title: String::new(), view: 0, url: url.into(), icon: None, opening: go && !url.is_empty(), loading: false, audio: false, private,
+            back: false, fwd: false, blocked: 0, used: Instant::now() };
+        let at = a.tabs.iter().position(|t| t.id == a.active).filter(|_| go && !url.is_empty()).map_or(a.tabs.len(), |i| i + 1);
+        a.tabs.insert(at, t);
+        a.dirty = true;
+        if go { a.active = a.next; }
+        a.next
+    });
+    if go { show_active(); }
+    id
+}
+fn activate(id: i32) {
+    let load = with(|a| {
+        let old = a.active;
+        if let Some(t) = a.tab(old) { t.used = Instant::now(); }
+        a.active = id;
+        let t = a.tab(id)?;
+        t.used = Instant::now();
+        // Karta z poprzedniej sesji ładuje się dopiero, gdy się na nią wejdzie.
+        if t.view == 0 && !t.opening && !t.url.is_empty() { t.opening = true; return Some(t.url.clone()); }
+        None
+    });
+    show_active();
+    if let Some(m) = ui() { m.set_hints(list(vec![])); m.invoke_blur(); }
+    if let Some(u) = load { web::open(id, &u); }
+}
+fn go(s: &str) {
+    let Some((u, id, view, opening)) = with(|a| { let u = address(s, a.set.search)?; let c = a.cur()?; Some((u, c.id, c.view, c.opening)) }) else { return };
+    with(|a| if let Some(t) = a.tab(id) { t.url = u.clone(); t.loading = true; t.opening = true; });
+    if let Some(m) = ui() { m.set_hints(list(vec![])); m.invoke_blur(); }
+    show_active();
+    if view != 0 { web::navigate(view, &u); focus_page(); } else if !opening { web::open(id, &u); }
+}
+fn close(id: i32) {
+    let (view, next, last) = with(|a| {
+        let Some(i) = a.tabs.iter().position(|t| t.id == id) else { return (0, 0, false) };
+        let t = a.tabs.remove(i);
+        if !t.private && !t.url.is_empty() { a.closed.push(t.url.clone()); if a.closed.len() > 30 { a.closed.remove(0); } }
+        a.dirty = true;
+        let n = if a.active == id { a.tabs.get(i.min(a.tabs.len().saturating_sub(1))).map_or(0, |t| t.id) } else { 0 };
+        (t.view, n, a.tabs.is_empty())
+    });
+    if view != 0 { web::tell(view, "destroy"); }
+    if last { new_tab("", false, true); } else if next != 0 { activate(next); }
+    refresh();
+}
+pub fn show_active() {
+    let (v, r) = with(|a| (a.cur().filter(|t| !t.url.is_empty()).map_or(0, |t| t.view), a.rect));
+    if let Some(u) = ui() { web::show(v, r, u.window().scale_factor()); }
+    refresh();
+}
+pub fn focus_page() { if with(|a| a.cur().is_some_and(|t| t.view != 0 && !t.url.is_empty())) { web::send(serde_json::json!({"c": "focus"})); } }
+/// Karta otwarta przez stronę: silnik już ją ma, trzeba tylko dodać ją do listy.
+pub fn adopt(view: u64, private: bool, go: bool) {
+    let id = new_tab("about:blank", private, false);
+    with(|a| if let Some(t) = a.tab(id) { t.view = view; t.opening = true; });
+    if go { activate(id); }
+}
+fn layout() {
+    let Some(u) = ui() else { return };
+    let s = u.window().scale_factor();
+    let p = |v: f32| (v * s).round() as i32;
+    let r = RECT { left: p(u.get_web_x()), top: p(u.get_web_y()), right: p(u.get_web_x() + u.get_web_w()), bottom: p(u.get_web_y() + u.get_web_h()) };
+    for (i, v) in [p(u.get_drag_x()), p(u.get_drag_x() + u.get_drag_w()), if u.get_fullscreen() { 0 } else { p(u.get_drag_h()) }].into_iter().enumerate() { win::DRAG[i].store(v, Relaxed); }
+    u.set_maxed(u.window().is_maximized());
+    with(|a| a.rect = r);
+    show_active();
+}
+pub fn fullscreen(on: bool) {
+    let Some(u) = ui() else { return };
+    u.set_fullscreen(on);
+    u.window().set_fullscreen(on);
+    Timer::single_shot(Duration::from_millis(60), layout);
+}
+/// Strona albo cały silnik (None) przestał działać.
+pub fn failed(id: Option<i32>) {
+    with(|a| for t in a.tabs.iter_mut().filter(|t| id.is_none_or(|i| t.id == i)) { t.view = 0; t.opening = false; t.loading = false; t.audio = false; });
+    note("Strona przestała działać. Odśwież ją, żeby wróciła.");
+    show_active();
+}
+/// Po celowym restarcie silnika: wczytuje na nowo tylko bieżącą kartę.
+pub fn forget_views() {
+    let id = with(|a| { for t in &mut a.tabs { t.view = 0; t.opening = false; t.loading = false; } a.active });
+    activate(id);
+}
+pub fn download(op: u64, path: &str, got: i64, all: i64, state: i32) {
+    let new = with(|a| {
+        if let Some(d) = a.downloads.iter_mut().find(|d| d.op == op && d.state == 0) { d.got = got; d.all = all; d.state = state; if !path.is_empty() { d.path = path.into(); } return false; }
+        if a.downloads.iter().any(|d| d.op == op) { return false; }
+        a.next += 1;
+        a.downloads.insert(0, Download { id: a.next, path: path.into(), got, all, state, op });
+        true
+    });
+    if new && let Some(u) = ui() { u.set_panel(3); }
+    show_downloads();
+}
+fn mb(n: i64) -> String { if n < 1 << 20 { format!("{} kB", n >> 10) } else { format!("{:.1} MB", n as f64 / 1048576.0).replace('.', ",") } }
+fn show_downloads() {
+    let v = with(|a| a.downloads.iter().map(|d| {
+        let name = d.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let s = match d.state { 1 => format!("Gotowe, {}", mb(d.got)), 2 => "Przerwane".into(), _ if d.all > 0 => format!("{} z {}", mb(d.got), mb(d.all)), _ => mb(d.got) };
+        Item { n: if d.state == 1 { 1.0 } else if d.all > 0 { d.got as f32 / d.all as f32 } else { 0.0 }, ..item(d.id, &name, &s, if d.state == 0 { "run" } else { "end" }) }
+    }).collect::<Vec<_>>());
+    if let Some(u) = ui() { u.set_downloads(list(v)); }
+}
+
+/// Odświeża interfejs najwyżej raz na obieg pętli, nawet gdy silnik zgłosi sto zdarzeń naraz.
+pub fn refresh() {
+    if with(|a| std::mem::replace(&mut a.queued, true)) { return; }
+    Timer::single_shot(Duration::from_millis(15), refresh_now);
+}
+fn refresh_now() {
+    let Some(u) = ui() else { return };
+    with(|a| {
+        a.queued = false;
+        let rows: Vec<TabInfo> = a.tabs.iter().map(|t| TabInfo { id: t.id, title: (if !t.title.is_empty() { t.title.clone() } else if t.url.is_empty() { if t.private { "Prywatna".into() } else { "Start".into() } } else { host(&t.url).unwrap_or_else(|| t.url.clone()) }).into(),
+            has_icon: t.icon.is_some(), icon: t.icon.clone().unwrap_or_default(), loading: t.loading, asleep: t.view == 0 && !t.opening && !t.url.is_empty(), audio: t.audio, private: t.private }).collect();
+        while a.model.row_count() > rows.len() { a.model.remove(a.model.row_count() - 1); }
+        for (i, r) in rows.into_iter().enumerate() { if i < a.model.row_count() { if a.model.row_data(i).as_ref() != Some(&r) { a.model.set_row_data(i, r); } } else { a.model.push(r); } }
+        u.set_active(a.active);
+        u.set_total(a.set.blocked_total.to_string().into());
+        u.set_list_state(if a.set.ads { ads::STATE.load(Relaxed) } else { 0 });
+        let Some(t) = a.cur() else { return };
+        u.set_show_start(t.url.is_empty());
+        if u.get_url() != t.url.as_str() { u.set_url(t.url.clone().into()); }
+        u.set_secure(t.url.starts_with("https:") || t.url.starts_with("about:") || t.url.starts_with("file:"));
+        u.set_loading(t.loading); u.set_can_back(t.back); u.set_can_forward(t.fwd); u.set_private(t.private);
+        u.set_starred(a.marks.iter().any(|b| b.url == t.url));
+        u.set_shield(a.shield(&t.url));
+        u.set_shield_count(t.blocked.to_string().into());
+        let o = vault::origin(&t.url).unwrap_or_default();
+        u.set_logins(a.vault.for_origin(&o).len() as i32);
+        u.set_site(o.into());
+    });
+}
+fn show_marks() { if let Some(u) = ui() { u.set_bookmarks(list(with(|a| a.marks.iter().map(|b| item(0, &b.title, &b.url, &b.title.chars().next().unwrap_or('?').to_uppercase().to_string())).collect()))); } }
+fn show_passwords() {
+    let (v, n, csv) = with(|a| {
+        let q = a.find_pass.to_lowercase();
+        (a.vault.items.iter().enumerate().filter(|(_, l)| q.is_empty() || l.origin.contains(&q) || l.user.to_lowercase().contains(&q)).map(|(i, l)| item(i as i32, l.origin.split("://").last().unwrap_or(""), &l.user, "")).collect(), a.vault.items.len(), a.csv.is_some())
+    });
+    if let Some(u) = ui() { u.set_passwords(list(v)); u.set_pass_total(n as i32); u.set_csv_left(csv); }
+    refresh();
+}
+fn show_history() {
+    let v = with(|a| { let q = a.find_hist.to_lowercase(); a.history.iter().rev().filter(|v| q.is_empty() || v.title.to_lowercase().contains(&q) || v.url.contains(&q)).take(500).map(|v| item(0, &v.title, &v.url, &win::when(v.time))).collect() });
+    if let Some(u) = ui() { u.set_history(list(v)); }
+}
+fn show_prefs() {
+    let Some(u) = ui() else { return };
+    with(|a| {
+        let s = &a.set;
+        u.set_prefs(Prefs { tint: s.tint, search: s.search, ads: s.ads, cookies: s.cookies, gpu: s.gpu, sleep: s.sleep, restore: s.restore, dark: s.dark });
+        u.global::<Theme>().set_tint(s.tint);
+        u.set_gpu(if a.gpu_on { "wł." } else { "wył." }.into());
+        let c = &a.account;
+        u.set_account(UiAccount { exists: !c.nick.is_empty(), nick: c.nick.clone().into(), email: c.email.clone().into(), linked: !c.refresh.is_empty(), client: !c.client_id.is_empty(),
+            passwords: c.with_passwords, history: c.with_history, last: if c.last == 0 { "jeszcze nie było".into() } else { win::when(c.last).into() }, busy: a.busy });
+        u.set_lists_info(ads::info().into());
+    });
+}
+fn start_ads(force: bool) {
+    let c = with(|a| a.set.cookies);
+    ads::start(c, force, move |new| { let _ = slint::invoke_from_event_loop(move || { if new && (force || web::without_lists()) { web::restart(); } show_prefs(); refresh(); }); });
+}
+
+fn pref(k: &str, v: i32) {
+    let on = v != 0;
+    with(|a| { match k {
+        "tint" => a.set.tint = v, "search" => a.set.search = v, "ads" => a.set.ads = on, "cookies" => a.set.cookies = on, "gpu" => a.set.gpu = on,
+        "sleep" => a.set.sleep = v, "restore" => a.set.restore = on, "dark" => a.set.dark = on,
+        "acc-pass" => { a.account.with_passwords = on; a.account.save(); } "acc-hist" => { a.account.with_history = on; a.account.save(); }
+        _ => {}
+    } a.sig += 1; a.dirty = true; });
+    match k {
+        "cookies" => start_ads(true),
+        "dark" => for v in with(|a| a.tabs.iter().map(|t| t.view).chain([0]).collect::<Vec<_>>()) { web::dark(v, on); },
+        "ads" => { if on && web::without_lists() { web::restart(); } else { web::shield(); } }
+        _ => {}
+    }
+    show_prefs();
+    refresh();
+}
+
+fn background<T: Send + 'static>(job: impl FnOnce() -> Result<T, String> + Send + 'static, done: impl FnOnce(T) -> String + Send + 'static) {
+    if with(|a| std::mem::replace(&mut a.busy, true)) { return; }
+    show_prefs();
+    std::thread::spawn(move || {
+        let r = job();
+        let _ = slint::invoke_from_event_loop(move || {
+            with(|a| a.busy = false);
+            let m = match r { Ok(v) => done(v), Err(e) => e };
+            show_prefs();
+            note(&m);
+        });
+    });
+}
+fn push() {
+    let (acc, p, sig) = with(|a| {
+        let c = a.account.clone();
+        (c.clone(), sync::Profile { nick: c.nick.clone(), settings: a.set.clone(), bookmarks: a.marks.clone(), tabs: a.tabs.iter().filter(|t| !t.private && !t.url.is_empty()).map(|t| t.url.clone()).collect(),
+            history: if c.with_history { a.history.clone() } else { vec![] }, logins: if c.with_passwords { a.vault.items.clone() } else { vec![] } }, a.sig)
+    });
+    background(move || sync::push(&sync::Api::default(), &acc, &p), move |_| { with(|a| { a.account.last = now(); a.synced = sig; a.account.save(); }); "Kopia profilu jest na Twoim Dysku Google.".into() });
+}
+fn restore(p: sync::Profile) -> String {
+    let (n, urls) = with(|a| {
+        let total = a.set.blocked_total.max(p.settings.blocked_total);
+        a.set = Settings { blocked_total: total, ..p.settings };
+        for b in p.bookmarks { if !a.marks.iter().any(|m| m.url == b.url) { a.marks.push(b); } }
+        store::save("zakladki.json", &a.marks);
+        for v in p.history { if !a.history.contains(&v) { a.history.push(v); } }
+        a.history.sort_by_key(|v| v.time);
+        let n = a.vault.merge(p.logins);
+        a.vault.save();
+        let have: Vec<String> = a.tabs.iter().map(|t| t.url.clone()).collect();
+        a.save();
+        (n.0 + n.1, p.tabs.into_iter().filter(|u| !have.contains(u)).collect::<Vec<_>>())
+    });
+    for u in urls { new_tab(&u, false, false); }
+    show_marks(); show_passwords(); show_history(); refresh();
+    format!("Przywrócono profil (hasła: {n}).")
+}
+
+pub fn act(name: &str, n: i32) {
+    let (id, view) = with(|a| a.cur().map(|t| (t.id, t.view)).unwrap_or((0, 0)));
+    match name {
+        "tab" => activate(n),
+        "tab-close" => close(n),
+        "close" => close(id),
+        "new" | "private" => { new_tab("", name == "private", true); act("address", 0); }
+        "reopen" => if let Some(u) = with(|a| a.closed.pop()) { let i = new_tab(&u, false, true); web::open(i, &u); },
+        "cycle" | "nth" => { let t = with(|a| { let c = a.tabs.len() as i32; let i = a.tabs.iter().position(|t| t.id == a.active).unwrap_or(0) as i32; a.tabs[if name == "nth" { if n == 9 { c - 1 } else { (n - 1).min(c - 1) } } else { (i + n).rem_euclid(c) } as usize].id }); activate(t); }
+        "address" => { win::focus(); if let Some(u) = ui() { u.invoke_focus_address(); } }
+        "web-focus" => { if let Some(u) = ui() { u.invoke_blur(); } focus_page(); }
+        "back" => web::step(view, -1),
+        "forward" => web::step(view, 1),
+        "reload" => if view != 0 { web::tell(view, "reload"); } else { activate(id); },
+        "stop" => web::tell(view, "stop"),
+        "home" => { if with(|a| a.cur().is_some_and(|t| !t.url.is_empty())) { new_tab("", false, true); } }
+        "full" => { let on = ui().is_some_and(|u| u.get_fullscreen()); if on && view != 0 { web::tell(view, "unfull"); } fullscreen(!on); }
+        "min" => if let Some(u) = ui() { u.window().set_minimized(true); },
+        "max" => if let Some(u) = ui() { let m = u.window().is_maximized(); u.window().set_maximized(!m); Timer::single_shot(Duration::from_millis(50), layout); },
+        "quit" => { with(|a| a.save()); let _ = slint::quit_event_loop(); }
+        "panel" => {
+            if let Some(u) = ui() { u.set_panel(if u.get_panel() == n { 0 } else { n }); }
+            match n { 2 => show_passwords(), 4 => show_history(), _ => show_prefs() }
+        }
+        "star" => {
+            with(|a| { let Some((u, t)) = a.cur().filter(|t| !t.url.is_empty()).map(|t| (t.url.clone(), t.title.clone())) else { return };
+                if let Some(i) = a.marks.iter().position(|b| b.url == u) { a.marks.remove(i); } else { a.marks.push(Bookmark { title: if t.is_empty() { host(&u).unwrap_or_default() } else { t }, url: u }); }
+                a.sig += 1; store::save("zakladki.json", &a.marks); });
+            show_marks(); refresh();
+        }
+        "shield" => {
+            let h = with(|a| { let h = a.cur().and_then(|t| host(&t.url))?; match a.set.shield_off.iter().position(|x| *x == h) { Some(i) => { a.set.shield_off.remove(i); } None => a.set.shield_off.push(h.clone()) } a.sig += 1; a.dirty = true; Some((a.shield(&format!("https://{h}")), h)) });
+            if let Some((on, h)) = h { note(&format!("Osłona {} dla {h}.", if on { "włączona" } else { "wyłączona" })); web::shield(); if view != 0 { web::tell(view, "reload"); } }
+            refresh();
+        }
+        "lists" => { note("Pobieram listy..."); start_ads(true); }
+        "fill" => if view != 0 {
+            // Kolejne kliknięcia wybierają następny zapisany login dla tej strony.
+            let l = with(|a| { let o = a.cur().and_then(|t| vault::origin(&t.url))?; let v = a.vault.for_origin(&o); if v.is_empty() { return None; } let l = v[a.sig as usize % v.len()].clone(); a.sig += 1; Some(l) });
+            if let Some(l) = l { web::run(view, &vault::fill_script(&l)); note(&format!("Wstawiam login {}.", l.user)); }
+        },
+        "import" => if let Some(p) = win::pick_file("Wybierz plik haseł wyeksportowany z Edge", "Plik CSV", "*.csv") {
+            let r = std::fs::read(&p).map_err(|_| "Nie można odczytać pliku.").and_then(|mut b| { let mut t = String::from_utf8_lossy(&b).into_owned(); let r = vault::parse_csv(&t); zeroize::Zeroize::zeroize(&mut b); zeroize::Zeroize::zeroize(&mut t); r });
+            match r {
+                Ok((v, skip)) => { let (x, y, ok) = with(|a| { let (x, y) = a.vault.merge(v); let ok = a.vault.save(); if ok { a.csv = Some(p); } a.sig += 1; (x, y, ok) });
+                    note(&if ok { format!("Dodane: {x}, zmienione: {y}, pominięte: {skip}. Usuń teraz plik CSV.") } else { "Nie udało się zapisać sejfu.".into() }); }
+                Err(e) => note(e),
+            }
+            show_passwords();
+        },
+        "csv-del" => { if let Some(p) = with(|a| a.csv.take()) { note(if std::fs::remove_file(&p).is_ok() { "Plik CSV usunięty." } else { "Nie udało się usunąć pliku CSV. Usuń go ręcznie." }); } show_passwords(); }
+        "copy-user" => if let Some(t) = with(|a| a.vault.items.get(n as usize).map(|l| l.user.clone())) { win::copy_secret(&t); note("Skopiowano login."); },
+        "copy-pass" => if let Some(l) = with(|a| a.vault.items.get(n as usize).cloned()) { let s = win::copy_secret(&l.pass); note("Skopiowano hasło. Schowek wyczyści się za 30 sekund."); Timer::single_shot(Duration::from_secs(30), move || win::clear_clipboard(s)); },
+        "pass-del" => { with(|a| { if (n as usize) < a.vault.items.len() { a.vault.items.remove(n as usize); a.vault.save(); a.sig += 1; } }); show_passwords(); }
+        "hist-clear" => { with(|a| { a.history.clear(); a.save(); }); show_history(); }
+        "dl-dir" => { let p = std::env::var("USERPROFILE").unwrap_or_default() + "\\Downloads"; win::shell("explorer.exe", &format!("\"{p}\"")); }
+        "dl-show" => if let Some(p) = with(|a| a.downloads.iter().find(|d| d.id == n).map(|d| d.path.clone())) { win::shell("explorer.exe", &format!("/select,\"{}\"", p.display())); },
+        "dl-stop" => if let Some(o) = with(|a| a.downloads.iter().find(|d| d.id == n).map(|d| d.op)) { web::tell(o, "dl-stop"); },
+        "g-client" => if let Some(p) = win::pick_file("Wybierz plik klienta OAuth z Google Cloud", "Plik JSON", "*.json") {
+            match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|t| sync::read_client(&t)) {
+                Ok((i, s)) => { with(|a| { a.account.client_id = i; a.account.client_secret = s; a.account.save(); }); note("Klient Google zapisany."); }
+                Err(e) => note(&e),
+            }
+            show_prefs();
+        },
+        "g-link" => {
+            let (i, s) = with(|a| (a.account.client_id.clone(), a.account.client_secret.clone()));
+            note("Dokończ logowanie w swojej domyślnej przeglądarce.");
+            background(move || sync::link(&sync::Api::default(), &i, &s, |u| win::shell(u, ""), Duration::from_secs(240)), |(r, m)| { with(|a| { a.account.refresh = r; a.account.email = m; a.account.save(); }); "Połączono z Google.".into() });
+        }
+        "g-unlink" => { with(|a| { a.account.refresh.clear(); a.account.email.clear(); a.account.save(); }); show_prefs(); note("Odłączono. Kopia na Dysku Google została."); }
+        "g-push" => push(),
+        "g-pull" => { let c = with(|a| a.account.clone()); background(move || sync::pull(&sync::Api::default(), &c), restore); }
+        _ => {}
+    }
+}
+
+/// Co 5 sekund: pamięć, zegar, usypianie kart, zapis i kopia.
+fn tick() {
+    let Some(u) = ui() else { return };
+    let (c, d) = win::clock();
+    if u.get_clock() != c.as_str() { u.set_clock(c.into()); u.set_date(d.into()); }
+    if !u.window().is_minimized() {
+        let mut p = web::pids();
+        p.push(std::process::id());
+        u.set_memory(format!("{} MB", win::memory(&p)).into());
+    }
+    let idle = with(|a| {
+        if a.dirty { a.save(); }
+        let Some(s) = a.set.sleep_secs() else { return vec![] };
+        let act = a.active;
+        // Uśpiona karta oddaje całą pamięć i wczytuje się od nowa. Prywatnej nie ruszamy, bo straciłaby sesję.
+        a.tabs.iter_mut().filter(|t| t.id != act && t.view != 0 && !t.private && !t.audio && !t.loading && t.used.elapsed().as_secs() >= s).map(|t| { t.opening = false; std::mem::take(&mut t.view) }).collect::<Vec<_>>()
+    });
+    if !idle.is_empty() { refresh(); }
+    for v in idle { web::tell(v, "destroy"); }
+    if with(|a| !a.busy && !a.account.refresh.is_empty() && a.sig != a.synced && now() - a.account.last > 600) { push(); }
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let u = Main::new()?;
+    let set: Settings = store::load("ustawienia.json").unwrap_or_default();
+    let model = Rc::new(VecModel::default());
+    u.set_tabs(model.clone().into());
+    APP.with(|a| *a.borrow_mut() = Some(App { ui: u.as_weak(), tabs: vec![], active: 0, next: 0, closed: vec![], model, gpu_on: set.gpu, set,
+        marks: store::load("zakladki.json").unwrap_or_else(default_bookmarks), history: store::load("historia.json").unwrap_or_default(), dirty: false, vault: Vault::load(), account: sync::Account::load(),
+        busy: false, csv: None, find_pass: String::new(), find_hist: String::new(), downloads: vec![], sig: 0, synced: 0, rect: RECT::default(), queued: false }));
+    u.set_version(format!("Majestic {} (prototyp). Silnik stron: Ladybird 2026.52.1. Interfejs: Slint. Osłona: adblock-rust i listy Brave, EasyList oraz uBlock Origin.", env!("CARGO_PKG_VERSION")).into());
+    u.on_act(|a, n| act(&a, n));
+    u.on_go(|s| go(&s));
+    u.on_typed(|s| { let h = with(|a| a.hints(&s)); if let Some(u) = ui() { u.set_hints(list(h)); } });
+    u.on_layout(layout);
+    u.on_set_pref(|k, v| pref(&k, v));
+    u.on_filter_passwords(|s| { with(|a| a.find_pass = s.into()); show_passwords(); });
+    u.on_filter_history(|s| { with(|a| a.find_hist = s.into()); show_history(); });
+    u.on_add_password(|n, p| { let ok = with(|a| { let Some(o) = a.cur().and_then(|t| vault::origin(&t.url)) else { return false }; a.vault.merge(vec![vault::Login { origin: o, user: n.into(), pass: p.into() }]); a.sig += 1; a.vault.save() }); note(if ok { "Zapisano w sejfie." } else { "Nie udało się zapisać." }); show_passwords(); });
+    u.on_create_account(|n, p| { let ok = with(|a| { a.account.nick = n.trim().into(); a.account.pass = p.into(); a.account.save() }); if !ok { with(|a| a.account = sync::Account::load()); } show_prefs(); note(if ok { "Konto Majestic gotowe." } else { "Nie udało się zapisać konta." }); ok });
+    u.on_key(|k, c, s, al| {
+        let k = match k.chars().next() { Some('\t') | Some('\u{19}') => "tab".into(), Some('\u{f708}') => "f5".into(), Some('\u{f70e}') => "f11".into(), Some('\u{f702}') => "left".into(), Some('\u{f703}') => "right".into(), _ => k.to_lowercase() };
+        match shortcut(&k, c, s, al) { Some((a, n)) => { Timer::single_shot(Duration::ZERO, move || act(a, n)); true } None => false }
+    });
+    u.window().on_close_requested(|| { with(|a| a.save()); let _ = slint::quit_event_loop(); slint::CloseRequestResponse::HideWindow });
+    show_marks(); show_prefs(); tick();
+    u.show()?;
+    Timer::single_shot(Duration::ZERO, start);
+    let t = Timer::default();
+    t.start(TimerMode::Repeated, Duration::from_secs(5), tick);
+    slint::run_event_loop()?;
+    web::stop();
+    Ok(())
+}
+/// Adresy z drugiego uruchomienia programu.
+pub fn outside(urls: &[String]) {
+    new_tab("", false, true);
+    let mut u = urls.iter();
+    if let Some(a) = u.next() { go(a); }
+    for a in u { if let Some(a) = address(a, 0) { new_tab(&a, false, false); } }
+}
+fn start() {
+    let Some(u) = ui() else { return };
+    let h = u.window().window_handle();
+    let Some(RawWindowHandle::Win32(w)) = h.window_handle().ok().map(|h| h.as_raw()) else { Timer::single_shot(Duration::from_millis(5), start); return };
+    win::frame(HWND(w.hwnd.get() as *mut _));
+    layout();
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
+    let old: Vec<String> = if with(|a| a.set.restore) { store::load("karty.json").unwrap_or_default() } else { vec![] };
+    for t in &old { new_tab(t, false, false); }
+    outside(&args);
+    if with(|a| a.set.ads) { start_ads(false); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn typed_address() {
+        for (i, o) in [("example.com", "https://example.com"), ("example.com/a?b=1", "https://example.com/a?b=1"), ("localhost:3000", "http://localhost:3000"), ("192.168.1.1", "http://192.168.1.1"),
+            ("https://x.pl", "https://x.pl"), ("about:version", "about:version"), ("jak zrobić ciasto", "https://www.google.com/search?q=jak+zrobi%C4%87+ciasto"), ("3.14", "https://www.google.com/search?q=3.14"),
+            ("javascript:alert(1)", "https://www.google.com/search?q=javascript%3Aalert%281%29"), ("a.b", "https://www.google.com/search?q=a.b")] { assert_eq!(address(i, 0).unwrap(), o, "{i}"); }
+        assert_eq!(address("  ", 0), None);
+        assert!(address("kot", 1).unwrap().starts_with("https://search.brave.com/search?q=kot"));
+    }
+    #[test]
+    fn shortcuts() {
+        assert_eq!(shortcut("t", true, false, false), Some(("new", 0)));
+        assert_eq!(shortcut("3", true, false, false), Some(("nth", 3)));
+        // AltGr to Ctrl+Alt: polskie znaki nie mogą uruchamiać skrótów.
+        assert_eq!(shortcut("l", true, false, true), None);
+        assert_eq!(shortcut("t", false, false, false), None);
+    }
+}

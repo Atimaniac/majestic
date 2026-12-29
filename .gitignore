@@ -1,0 +1,7 @@
+target/
+/kopia-webview2/
+/program/
+/zrzut-ladybird.png
+/zrzuty/2-strona-bez-reklam.png
+*.exe
+*.csv
