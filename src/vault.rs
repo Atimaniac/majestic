@@ -23,14 +23,22 @@ fn dpapi(data: &[u8], enc: bool) -> Option<Vec<u8>> {
     }
 }
 
-pub struct Vault { pub items: Vec<Login>, locked: bool }
+/// Zaszyfrowany plik tego konta Windows. Gdy plik należy do innego konta (przeniesiona wersja portable),
+/// zostaje nietknięty, a to konto dostaje własny obok.
+pub fn file(name: &str) -> std::path::PathBuf { own(crate::store::dir(), name, &std::env::var("COMPUTERNAME").unwrap_or_default()) }
+fn own(d: &std::path::Path, name: &str, pc: &str) -> std::path::PathBuf {
+    let p = d.join(format!("{name}.bin"));
+    match std::fs::read(&p) { Ok(b) if open(&b).is_none() => d.join(format!("{name}-{pc}.bin")), _ => p }
+}
+
+pub struct Vault { pub items: Vec<Login>, pub locked: bool }
 impl Vault {
     pub fn load() -> Self {
-        let p = crate::store::dir().join("sejf.bin");
+        let p = file("sejf");
         let Ok(b) = std::fs::read(p) else { return Self { items: vec![], locked: false } };
         match open(&b).and_then(|mut d| { let r = serde_json::from_slice(&d).ok(); d.zeroize(); r }) {
             Some(items) => Self { items, locked: false },
-            // Pliku nie da się odczytać (inne konto Windows): nie wolno go nadpisać.
+            // Pliku nie da się odczytać: nie wolno go nadpisać.
             None => Self { items: vec![], locked: true },
         }
     }
@@ -39,7 +47,7 @@ impl Vault {
         let Ok(mut j) = serde_json::to_vec(&self.items) else { return false };
         let s = seal(&j);
         j.zeroize();
-        s.is_some_and(|b| crate::store::write(&crate::store::dir().join("sejf.bin"), &b).is_ok())
+        s.is_some_and(|b| crate::store::write(&file("sejf"), &b).is_ok())
     }
     /// Zwraca (dodane, zmienione).
     pub fn merge(&mut self, new: Vec<Login>) -> (usize, usize) {
@@ -136,4 +144,17 @@ mod tests {
         assert!(!v.save());
         assert!(fill_script(&l("https://a.pl", "\"</script>\n")).contains("\\\"</script>\\n"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn moved_to_another_pc() {
+    let d = std::env::temp_dir().join("mj-sejf");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    assert!(own(&d, "sejf", "B").ends_with("sejf.bin"));
+    std::fs::write(d.join("sejf.bin"), seal(b"[]").unwrap()).unwrap();
+    assert!(own(&d, "sejf", "B").ends_with("sejf.bin"));
+    std::fs::write(d.join("sejf.bin"), b"cudze").unwrap();
+    assert!(own(&d, "sejf", "B").ends_with("sejf-B.bin"));
 }

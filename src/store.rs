@@ -5,12 +5,30 @@ use std::{fs, io::Write, path::{Path, PathBuf}, sync::OnceLock};
 pub fn dir() -> &'static Path {
     static D: OnceLock<PathBuf> = OnceLock::new();
     D.get_or_init(|| {
-        let p = std::env::var_os("MAJESTIC_DATA").map(PathBuf::from).unwrap_or_else(|| {
+        let p = std::env::var_os("MAJESTIC_DATA").map(PathBuf::from).or_else(portable).unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Majestic")
         });
         let _ = fs::create_dir_all(&p);
         p
     })
+}
+
+/// Plik portable.txt obok programu trzyma dane w folderze dane zamiast w profilu Windows.
+fn portable() -> Option<PathBuf> {
+    let e = std::env::current_exe().ok()?;
+    let d = e.parent()?;
+    d.join("portable.txt").exists().then(|| d.join("dane"))
+}
+/// Silnik zakłada w folderze danych gniazdo, a Windows przyjmuje dla niego najwyżej 107 bajtów ścieżki.
+const LONGEST: usize = 107 - r"\ladybird\runtime\Ladybird.socket".len();
+/// Dlaczego nie da się tu trzymać danych.
+pub fn problem(d: &Path) -> Option<String> {
+    let n = d.to_string_lossy().len();
+    if n > LONGEST { return Some(format!("Folder Majestic ma za długą ścieżkę (o {} znaków). Przenieś go bliżej początku dysku, na przykład do C:\\Majestic.", n - LONGEST)); }
+    let t = d.join("zapis.tmp");
+    let ok = fs::write(&t, b"").is_ok();
+    let _ = fs::remove_file(&t);
+    (!ok).then(|| format!("Nie mogę zapisywać w folderze {}. Przenieś Majestic tam, gdzie masz prawo zapisu.", d.display()))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -82,4 +100,15 @@ pub fn write(p: &Path, b: &[u8]) -> std::io::Result<()> {
 }
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+#[test]
+fn data_folder() {
+    let d = std::env::temp_dir().join("mj-dane");
+    let _ = fs::create_dir_all(&d);
+    // Ścieżka tymczasowa bywa długa, więc sprawdzamy tylko powód.
+    assert!(problem(&d).is_none_or(|p| p.contains("za długą")));
+    assert!(problem(Path::new(&format!("C:\\{}", "a".repeat(LONGEST)))).is_some_and(|p| p.contains("za długą")));
+    assert!(problem(Path::new("Q:\\brak")).is_some_and(|p| p.contains("zapisywać")));
 }

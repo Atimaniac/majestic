@@ -27,13 +27,13 @@ pub struct Account {
 }
 impl Account {
     pub fn load() -> Self {
-        std::fs::read(dir().join("konto.bin")).ok().and_then(|b| vault::open(&b)).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        std::fs::read(vault::file("konto")).ok().and_then(|b| vault::open(&b)).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
     pub fn save(&self) -> bool {
         let Ok(mut j) = serde_json::to_vec(self) else { return false };
         let s = vault::seal(&j);
         j.zeroize();
-        s.is_some_and(|b| write(&dir().join("konto.bin"), &b).is_ok())
+        s.is_some_and(|b| write(&vault::file("konto"), &b).is_ok())
     }
 }
 

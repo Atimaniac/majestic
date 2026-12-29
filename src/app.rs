@@ -327,7 +327,7 @@ fn show_passwords() {
         let q = a.find_pass.to_lowercase();
         (a.vault.items.iter().enumerate().filter(|(_, l)| q.is_empty() || l.origin.contains(&q) || l.user.to_lowercase().contains(&q)).map(|(i, l)| item(i as i32, l.origin.split("://").last().unwrap_or(""), &l.user, "")).collect(), a.vault.items.len(), a.csv.is_some())
     });
-    if let Some(u) = ui() { u.set_passwords(list(v)); u.set_pass_total(n as i32); u.set_csv_left(csv); }
+    if let Some(u) = ui() { u.set_passwords(list(v)); u.set_pass_total(n as i32); u.set_csv_left(csv); u.set_vault_locked(with(|a| a.vault.locked)); }
     refresh();
 }
 fn show_history() {

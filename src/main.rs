@@ -3,6 +3,7 @@ mod ads; mod app; mod marks; mod store; mod sync; mod vault; mod web; mod win;
 slint::include_modules!();
 
 fn main() {
+    if let Some(p) = store::problem(store::dir()) { return win::error(&p); }
     // Ladybird nie dzieli profilu między dwa silniki, więc drugie uruchomienie otwiera kartę w pierwszym oknie.
     if win::handed_over() { return; }
     if let Err(e) = app::run() {

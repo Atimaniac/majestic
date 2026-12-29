@@ -1,4 +1,4 @@
-import { ListView, ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView, AboutSlint } from "std-widgets.slint";
 import { Theme, T, Icon, IconBtn, Btn, Field, Check, Head } from "theme.slint";
 import { Item } from "start.slint";
 
@@ -33,6 +33,7 @@ export component Panel inherits Rectangle {
     in property <[Item]> downloads;
     in property <string> site;
     in property <int> pass-total;
+    in property <bool> vault-locked;
     in property <bool> csv-left;
     in property <string> lists-info;
     in property <string> version;
@@ -81,6 +82,7 @@ export component Panel inherits Rectangle {
                 Check { text: "Proś strony o ciemny wygląd"; on: root.prefs.dark; toggled => { root.set-pref("dark", self.on ? 0 : 1); } }
                 Head { text: "O programie"; }
                 Note { text: root.version; }
+                HorizontalLayout { alignment: start; AboutSlint { width: 170px; height: 90px; } }
             }
         }
 
@@ -97,6 +99,7 @@ export component Panel inherits Rectangle {
                 }
             }
             if root.csv-left : Btn { text: "Usuń plik CSV z jawnymi hasłami"; danger: true; clicked => { root.act("csv-del", 0); } }
+            if root.vault-locked : Note { text: "Pliku sejfu nie da się odczytać. Majestic go nie nadpisze, więc nowe hasła nie zostaną zapisane."; color: Theme.warn; }
             Field { hint: "Szukaj (" + root.pass-total + ")"; edited => { root.filter-passwords(self.text); } }
             ListView {
                 vertical-stretch: 1;

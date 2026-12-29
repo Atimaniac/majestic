@@ -49,6 +49,7 @@ export component Main inherits Window {
     in property <[Item]> downloads;
     in property <string> site;
     in property <int> pass-total;
+    in property <bool> vault-locked;
     in property <bool> csv-left;
     in property <string> lists-info;
     in property <string> version;
@@ -221,7 +222,7 @@ export component Main inherits Window {
                 if root.panel != 0 && !root.fullscreen : Panel {
                     width: 390px; kind: root.panel;
                     prefs: root.prefs; account: root.account; passwords: root.passwords; history: root.history; downloads: root.downloads;
-                    site: root.site; pass-total: root.pass-total; csv-left: root.csv-left; lists-info: root.lists-info; version: root.version;
+                    site: root.site; pass-total: root.pass-total; vault-locked: root.vault-locked; csv-left: root.csv-left; lists-info: root.lists-info; version: root.version;
                     close => { root.act("panel", 0); }
                     set-pref(k, v) => { root.set-pref(k, v); }
                     act(a, i) => { root.act(a, i); }
