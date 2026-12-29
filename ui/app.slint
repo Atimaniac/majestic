@@ -31,6 +31,11 @@ export component Main inherits Window {
     in property <string> memory: "-";
     in-out property <int> panel;
     in property <[Item]> bookmarks;
+    in property <[Item]> dials;
+    in property <[Item]> marks;
+    in property <int> marks-total;
+    in property <bool> show-bar: true;
+    in property <bool> more-marks;
     in property <[Item]> hints;
     in property <string> clock;
     in property <string> date;
@@ -55,6 +60,7 @@ export component Main inherits Window {
     callback typed(string);
     callback set-pref(string, int);
     callback filter-passwords(string);
+    callback filter-marks(string);
     callback filter-history(string);
     callback add-password(string, string);
     callback create-account(string, string) -> bool;
@@ -166,19 +172,40 @@ export component Main inherits Window {
                 }
             }
             strip := Rectangle {
-                height: root.fullscreen || (root.show-start && root.hints.length == 0) ? 0px : 28px; visible: self.height > 0px; clip: true;
+                height: root.fullscreen || (!root.show-bar && root.hints.length == 0) ? 0px : 32px; visible: self.height > 0px; clip: true;
                 background: Theme.bg;
-                HorizontalLayout {
+                if root.hints.length > 0 : HorizontalLayout {
                     alignment: start; padding-left: 10px; spacing: 4px;
-                    for b[i] in root.hints.length > 0 ? root.hints : root.bookmarks : Rectangle {
-                        property <bool> hint: root.hints.length > 0;
-                        width: min(hint ? 300px : 170px, bt.preferred-width + 20px);
-                        background: (hint && i == root.hint-index) || ba.has-hover ? Theme.faint : hint ? Theme.glow : transparent; border-radius: 8px; height: 24px;
+                    for b[i] in root.hints : Rectangle {
+                        width: min(300px, bt.preferred-width + 20px);
+                        background: i == root.hint-index || ba.has-hover ? Theme.faint : Theme.glow; border-radius: 8px; height: 26px;
                         accessible-role: button; accessible-label: b.a; accessible-action-default => { root.go(b.b); }
-                        bt := T { x: 10px; width: parent.width - 20px; text: b.a; font-size: 12px; color: (parent.hint && i == root.hint-index) || ba.has-hover ? Theme.fg : Theme.dim; }
+                        bt := T { x: 10px; width: parent.width - 20px; text: b.a; font-size: 12px; color: i == root.hint-index || ba.has-hover ? Theme.fg : Theme.dim; }
                         ba := TouchArea { mouse-cursor: pointer; clicked => { root.go(b.b); } }
                     }
                 }
+                // Szerokości liczy Rust, bo musi też wiedzieć, które zakładki trafiają pod przycisk ».
+                if root.hints.length == 0 : HorizontalLayout {
+                    padding-left: 10px; padding-right: 10px; spacing: 2px; alignment: start;
+                    for b in root.bookmarks : Rectangle {
+                        width: b.n * 1px; height: 28px; border-radius: 8px; background: ma.has-hover ? Theme.faint : transparent;
+                        accessible-role: button; accessible-label: b.a == "" ? b.b : b.a; accessible-action-default => { root.act(b.c == "folder" ? "mark-folder" : "mark-go", b.id); }
+                        if b.has-pic : Image { x: 8px; width: 16px; height: 16px; source: b.pic; image-rendering: smooth; }
+                        if !b.has-pic : Icon { x: 8px; width: 16px; text: b.c == "folder" ? "\u{e8b7}" : "\u{e774}"; font-size: 14px; color: b.c == "folder" ? Theme.accent : Theme.dim; }
+                        if b.a != "" : T { x: 30px; width: parent.width - 36px; text: b.a; font-size: 12px; color: ma.has-hover ? Theme.fg : Theme.dim; }
+                        ma := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.act(b.c == "folder" ? "mark-folder" : "mark-go", b.id); }
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.up && e.button == PointerEventButton.right { root.act(b.c == "folder" ? "mark-folder" : "mark-menu", b.id); }
+                                if e.kind == PointerEventKind.up && e.button == PointerEventButton.middle && b.c != "folder" { root.act("mark-tab", b.id); }
+                            }
+                        }
+                    }
+                    if root.marks-total == 0 : T { text: "Pasek zakładek jest pusty. Dodaj stronę gwiazdką albo zaimportuj ulubione."; font-size: 12px; color: Theme.dim; }
+                }
+                if root.hints.length == 0 && root.more-marks : IconBtn { x: parent.width - 78px; y: 1px; icon: "\u{e712}"; label: "Więcej zakładek"; clicked => { root.act("mark-more", 0); } }
+                if root.hints.length == 0 : IconBtn { x: parent.width - 42px; y: 1px; icon: "\u{e728}"; label: "Zakładki i import"; on: root.panel == 6; clicked => { root.act("panel", 6); } }
             }
             if !root.fullscreen : Rectangle { height: 1px; background: root.loading ? Theme.accent : Theme.faint; }
             HorizontalLayout {
@@ -186,7 +213,7 @@ export component Main inherits Window {
                 web := Rectangle {
                     horizontal-stretch: 1; background: Theme.bg;
                     if root.show-start : Start {
-                        dials: root.bookmarks; clock: root.clock; date: root.date; user: root.account.nick; blocked: root.total; memory: root.memory; gpu: root.gpu; private: root.private; list-state: root.list-state;
+                        dials: root.dials; clock: root.clock; date: root.date; user: root.account.nick; blocked: root.total; memory: root.memory; gpu: root.gpu; private: root.private; list-state: root.list-state;
                         go(u) => { root.go(u); }
                     }
                     if !root.show-start : T { text: "..."; horizontal-alignment: center; }
@@ -200,6 +227,8 @@ export component Main inherits Window {
                     act(a, i) => { root.act(a, i); }
                     go(u) => { root.go(u); }
                     filter-passwords(s) => { root.filter-passwords(s); }
+                    marks: root.marks; marks-total: root.marks-total;
+                    filter-marks(s) => { root.filter-marks(s); }
                     filter-history(s) => { root.filter-history(s); }
                     add-password(u, p) => { root.add-password(u, p); }
                     create-account(n, p) => { root.create-account(n, p) }

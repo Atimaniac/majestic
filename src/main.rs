@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod ads; mod app; mod store; mod sync; mod vault; mod web; mod win;
+mod ads; mod app; mod marks; mod store; mod sync; mod vault; mod web; mod win;
 slint::include_modules!();
 
 fn main() {

@@ -137,7 +137,7 @@ fn page(id: i32, e: Event) {
         "title" => with(|a| { if let Some(t) = a.tab(id) { t.title = e.title; } if a.tab(id).is_some_and(|t| !t.loading) { a.visit(id); } }),
         "start" => with(|a| if let Some(t) = a.tab(id) { t.loading = true; }),
         "done" => with(|a| { if let Some(t) = a.tab(id) { t.loading = false; } a.visit(id); }),
-        "icon" => { let i = icon(&e); with(|a| if let Some(t) = a.tab(id) { t.icon = i; }); }
+        "icon" => { let i = icon(&e); with(|a| if let Some(t) = a.tab(id) { t.icon = i; }); if e.w <= 64 { app::keep_icon(id, e.w, e.h, &e.px); } }
         "blocked" => with(|a| if let Some(t) = a.tab(id) {
             let more = e.n.saturating_sub(t.blocked);
             t.blocked = e.n;

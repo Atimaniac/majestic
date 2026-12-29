@@ -17,6 +17,10 @@ Przeglądarka dla Windows 11: interfejs w Rust i Slint, strony wyświetla Ladybi
 
 Ścieżka programu powinna być krótka, bo Windows ucina ścieżki dłuższe niż 260 znaków. Dane użytkownika są w `%LOCALAPPDATA%\Majestic` (zmienna `MAJESTIC_DATA` wskazuje inny folder, też krótki). `MAJESTIC_SILNIK_EXE` wskazuje inny łącznik, a `MAJESTIC_LOG` plik dziennika silnika.
 
+## Zakładki
+
+Pasek zakładek jest pod adresem. To, co się nie mieści, rozwija przycisk z trzema kropkami. Prawy przycisk myszy na zakładce otwiera ją w nowej karcie, przesuwa na początek albo usuwa. Gwiazdka na końcu paska otwiera listę z wyszukiwaniem i importem: **Importuj z Edge** czyta ulubione i ich ikony z profilu Edge na tym komputerze, a **Importuj z pliku HTML** przyjmuje eksport z dowolnej przeglądarki.
+
 ## Import haseł z Edge
 
 1. W Edge otwórz `edge://settings/autofill/passwords` i w menu przy liście wybierz eksport haseł.
@@ -38,7 +42,7 @@ W trybie testowym Google wygasza dostęp po 7 dniach i trzeba połączyć konto 
 
 ## Skróty
 
-Ctrl+T nowa karta, Ctrl+Shift+N prywatna, Ctrl+W zamknij, Ctrl+Shift+T przywróć, Ctrl+Tab następna, Ctrl+1..9, Ctrl+L adres, Ctrl+D zakładka, Ctrl+H historia, Ctrl+J pobrane, F5, F11.
+Ctrl+T nowa karta, Ctrl+Shift+N prywatna, Ctrl+W zamknij, Ctrl+Shift+T przywróć, Ctrl+Tab następna, Ctrl+1..9, Ctrl+L adres, Ctrl+D zakładka, Ctrl+H historia, Ctrl+J pobrane, Ctrl+Shift+O zakładki, Ctrl+Shift+B pasek zakładek, F5, F11.
 
 ## Licencje składników
 

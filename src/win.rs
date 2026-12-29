@@ -120,6 +120,47 @@ pub fn shell(file: &str, args: &str) {
     unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(file), &HSTRING::from(args), None, SW_SHOWNORMAL); }
 }
 
+/// Ciemne menu, tak jak w Eksploratorze. Windows udostępnia to tylko pod numerem funkcji.
+pub fn dark_menus() {
+    use windows::Win32::System::LibraryLoader::*;
+    unsafe {
+        let Ok(m) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        if let Some(f) = GetProcAddress(m, windows::core::PCSTR(135 as *const u8)) {
+            let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            f(1);
+        }
+    }
+}
+/// Rozwija menu przy kursorze i zwraca numer wybranej pozycji (od 1) albo 0. Pusty tekst to kreska.
+pub fn menu(items: &[String]) -> usize {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return 0 };
+        for (i, t) in items.iter().enumerate() {
+            let _ = if t.is_empty() { AppendMenuW(m, MF_SEPARATOR, 0, None) } else { AppendMenuW(m, MF_STRING, i + 1, &HSTRING::from(t.replace('&', "&&"))) };
+        }
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(main_hwnd());
+        let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, None, main_hwnd(), None);
+        let _ = DestroyMenu(m);
+        r.0.max(0) as usize
+    }
+}
+/// Szerokość tekstów na pasku zakładek w pikselach logicznych.
+pub fn text_widths(texts: &[&str]) -> Vec<f32> {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        // Dziesięciokrotny krój, żeby zaokrąglenia nie ucinały ostatniej litery.
+        let f = CreateFontW(-120, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
+        let old = SelectObject(dc, f.into());
+        let v = texts.iter().map(|t| { let u: Vec<u16> = t.encode_utf16().collect(); let mut s = SIZE::default(); let _ = GetTextExtentPoint32W(dc, &u, &mut s); s.cx as f32 / 10.0 }).collect();
+        SelectObject(dc, old);
+        let _ = DeleteObject(f.into());
+        let _ = DeleteDC(dc);
+        v
+    }
+}
 /// Kopiuje tekst poza historią schowka. Zwraca numer, po którym można go potem bezpiecznie wyczyścić.
 pub fn copy_secret(t: &str) -> u32 {
     unsafe {

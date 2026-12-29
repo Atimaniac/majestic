@@ -24,12 +24,13 @@ pub struct Settings {
     pub sleep: i32,
     pub restore: bool,
     pub dark: bool,
+    pub bar: bool,
     pub shield_off: Vec<String>,
     pub blocked_total: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { tint: 0, search: 0, ads: true, cookies: true, gpu: true, sleep: 1, restore: true, dark: true, shield_off: vec![], blocked_total: 0 }
+        Self { tint: 0, search: 0, ads: true, cookies: true, gpu: true, sleep: 1, restore: true, dark: true, bar: true, shield_off: vec![], blocked_total: 0 }
     }
 }
 impl Settings {
@@ -39,7 +40,13 @@ impl Settings {
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
-pub struct Bookmark { pub title: String, pub url: String }
+pub struct Bookmark {
+    pub title: String,
+    pub url: String,
+    /// Pusty oznacza, że zakładka leży wprost na pasku.
+    #[serde(default)]
+    pub folder: String,
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct Visit { pub title: String, pub url: String, pub time: i64 }
@@ -48,7 +55,7 @@ pub fn default_bookmarks() -> Vec<Bookmark> {
     [("YouTube", "https://www.youtube.com/"), ("Google", "https://www.google.com/"), ("Gmail", "https://mail.google.com/"),
      ("GitHub", "https://github.com/"), ("Steam", "https://store.steampowered.com/"), ("Discord", "https://discord.com/app"),
      ("Wikipedia", "https://pl.wikipedia.org/"), ("Mapy", "https://www.google.com/maps")]
-        .iter().map(|(t, u)| Bookmark { title: t.to_string(), url: u.to_string() }).collect()
+        .iter().map(|(t, u)| Bookmark { title: t.to_string(), url: u.to_string(), folder: String::new() }).collect()
 }
 
 /// Uszkodzony plik zostaje odłożony na bok, a nie nadpisany pustym.

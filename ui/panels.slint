@@ -2,7 +2,7 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, T, Icon, IconBtn, Btn, Field, Check, Head } from "theme.slint";
 import { Item } from "start.slint";
 
-export struct Prefs { tint: int, search: int, ads: bool, cookies: bool, gpu: bool, sleep: int, restore: bool, dark: bool }
+export struct Prefs { tint: int, search: int, ads: bool, cookies: bool, gpu: bool, sleep: int, restore: bool, dark: bool, bar: bool }
 export struct Account { exists: bool, nick: string, email: string, linked: bool, client: bool, passwords: bool, history: bool, last: string, busy: bool }
 
 component Pick inherits HorizontalLayout {
@@ -28,6 +28,8 @@ export component Panel inherits Rectangle {
     in property <Account> account;
     in property <[Item]> passwords;
     in property <[Item]> history;
+    in property <[Item]> marks;
+    in property <int> marks-total;
     in property <[Item]> downloads;
     in property <string> site;
     in property <int> pass-total;
@@ -39,6 +41,7 @@ export component Panel inherits Rectangle {
     callback act(string, int);
     callback go(string);
     callback filter-passwords(string);
+    callback filter-marks(string);
     callback filter-history(string);
     callback add-password(string, string);
     callback create-account(string, string) -> bool;
@@ -50,7 +53,7 @@ export component Panel inherits Rectangle {
         padding: 18px; spacing: 10px;
         HorizontalLayout {
             height: 30px;
-            T { text: root.kind == 1 ? "Ustawienia" : root.kind == 2 ? "Sejf haseł" : root.kind == 3 ? "Pobrane" : root.kind == 4 ? "Historia" : "Konto Majestic"; font-family: Theme.display; font-size: 22px; font-weight: 300; horizontal-stretch: 1; }
+            T { text: root.kind == 1 ? "Ustawienia" : root.kind == 2 ? "Sejf haseł" : root.kind == 3 ? "Pobrane" : root.kind == 4 ? "Historia" : root.kind == 6 ? "Zakładki" : "Konto Majestic"; font-family: Theme.display; font-size: 22px; font-weight: 300; horizontal-stretch: 1; }
             IconBtn { icon: "\u{e711}"; label: "Zamknij panel"; clicked => { root.close(); } }
         }
 
@@ -73,6 +76,7 @@ export component Panel inherits Rectangle {
                 Pick { options: ["1 min", "5 min", "15 min", "Nigdy"]; index: root.prefs.sleep; picked(i) => { root.set-pref("sleep", i); } }
                 Btn { text: "Sprawdź kartę graficzną"; clicked => { root.go("about:support"); } }
                 Head { text: "Start i strony"; }
+                Check { text: "Pokazuj pasek zakładek"; note: "Ctrl+Shift+B"; on: root.prefs.bar; toggled => { root.set-pref("bar", self.on ? 0 : 1); } }
                 Check { text: "Przywracaj karty po uruchomieniu"; on: root.prefs.restore; toggled => { root.set-pref("restore", self.on ? 0 : 1); } }
                 Check { text: "Proś strony o ciemny wygląd"; on: root.prefs.dark; toggled => { root.set-pref("dark", self.on ? 0 : 1); } }
                 Head { text: "O programie"; }
@@ -149,6 +153,29 @@ export component Panel inherits Rectangle {
                 }
             }
             Btn { text: "Wyczyść historię Majestic"; danger: true; clicked => { root.act("hist-clear", 0); } }
+        }
+
+        if root.kind == 6 : VerticalLayout {
+            vertical-stretch: 1; spacing: 10px;
+            Btn { primary: true; text: "Importuj z Edge"; clicked => { root.act("marks-edge", 0); } }
+            Btn { text: "Importuj z pliku HTML"; clicked => { root.act("marks-html", 0); } }
+            Field { hint: "Szukaj (" + root.marks-total + ")"; edited => { root.filter-marks(self.text); } }
+            ListView {
+                vertical-stretch: 1;
+                for b in root.marks : Rectangle {
+                    height: 44px;
+                    border-radius: 10px; background: xa.has-hover ? Theme.glow : transparent;
+                    xa := TouchArea { mouse-cursor: pointer; clicked => { root.go(b.b); } }
+                    if b.has-pic : Image { x: 8px; width: 16px; height: 16px; source: b.pic; image-rendering: smooth; }
+                    if !b.has-pic : Icon { x: 8px; width: 16px; text: "\u{e774}"; color: Theme.dim; }
+                    T { x: 34px; y: 4px; width: parent.width - 112px; height: 18px; text: b.a; }
+                    T { x: 34px; y: 23px; width: parent.width - 112px; height: 16px; text: b.c == "" ? b.b : b.c + "  " + b.b; color: Theme.dim; font-size: 11px; }
+                    HorizontalLayout { x: parent.width - 76px; y: 7px; width: 68px; height: 30px;
+                        IconBtn { icon: "\u{e718}"; label: "Na początek paska"; clicked => { root.act("mark-first", b.id); } }
+                        IconBtn { icon: "\u{e74d}"; label: "Usuń zakładkę"; clicked => { root.act("mark-del", b.id); } }
+                    }
+                }
+            }
         }
 
         if root.kind == 5 : ScrollView {

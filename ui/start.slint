@@ -1,5 +1,5 @@
 import { Theme, T, Icon, IconBtn, Field } from "theme.slint";
-export struct Item { id: int, a: string, b: string, c: string, n: float }
+export struct Item { id: int, a: string, b: string, c: string, n: float, pic: image, has-pic: bool }
 
 // Orbity w tle: same cienkie łuki, bez animacji, żeby nic nie zużywało karty graficznej w spoczynku.
 component Orbits inherits Rectangle {
@@ -86,7 +86,8 @@ export component Start inherits Rectangle {
                         y: ta.has-hover ? 4px : 8px; x: 26px; width: 60px; height: 60px; border-radius: 20px;
                         background: ta.has-hover ? Theme.metal : Theme.raised; border-width: 1px; border-color: Theme.faint;
                         animate y { duration: 140ms; easing: ease-out; }
-                        T { text: d.c; font-family: Theme.display; font-size: 24px; font-weight: 300; horizontal-alignment: center; color: ta.has-hover ? Theme.bg : Theme.fg; }
+                        if d.has-pic : Image { width: 28px; height: 28px; source: d.pic; image-rendering: smooth; }
+                        if !d.has-pic : T { text: d.c; font-family: Theme.display; font-size: 24px; font-weight: 300; horizontal-alignment: center; color: ta.has-hover ? Theme.bg : Theme.fg; }
                     }
                     T { x: 4px; y: 76px; width: parent.width - 8px; height: 20px; text: d.a; horizontal-alignment: center; color: ta.has-hover ? Theme.fg : Theme.dim; font-size: 12px; }
                     ta := TouchArea { mouse-cursor: pointer; clicked => { root.go(d.b); } }

@@ -851,7 +851,7 @@ static bool is_browser_shortcut(WPARAM k, KeyModifier m)
     if (!ctrl || alt)
         return false;
     if (shift)
-        return k == 'N' || k == 'T' || k == VK_TAB || k == 'R';
+        return k == 'N' || k == 'T' || k == VK_TAB || k == 'R' || k == 'B' || k == 'O';
     return k == VK_TAB || (k >= '1' && k <= '9') || (k < 128 && k && strchr("TWLDHJRN", static_cast<int>(k)));
 }
 

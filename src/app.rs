@@ -1,5 +1,5 @@
 //! Stan przeglądarki: karty, polecenia i połączenie interfejsu z silnikiem.
-use crate::{Account as UiAccount, Item, Main, Prefs, TabInfo, Theme, ads, store::{self, *}, sync, vault::{self, Vault}, web, win};
+use crate::{Account as UiAccount, Item, Main, Prefs, TabInfo, Theme, ads, marks, store::{self, *}, sync, vault::{self, Vault}, web, win};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
@@ -16,7 +16,7 @@ pub struct App {
     ui: Weak<Main>,
     pub tabs: Vec<Tab>, active: i32, next: i32, closed: Vec<String>, model: Rc<VecModel<TabInfo>>,
     pub set: Settings, marks: Vec<Bookmark>, history: Vec<Visit>, pub dirty: bool, pub gpu_on: bool,
-    vault: Vault, account: sync::Account, busy: bool, csv: Option<PathBuf>, find_pass: String, find_hist: String,
+    vault: Vault, account: sync::Account, busy: bool, csv: Option<PathBuf>, find_pass: String, find_hist: String, find_mark: String, bar_shown: usize, bar_width: i32, icons: std::collections::HashMap<String, Option<slint::Image>>,
     downloads: Vec<Download>, sig: u32, synced: u32, rect: RECT, queued: bool,
 }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -55,8 +55,8 @@ impl App {
         m.chain(h).filter(|(t, u)| (t.to_lowercase().contains(&q) || u.to_lowercase().contains(&q)) && seen.insert(u.to_string())).take(5).map(|(t, u)| item(0, t, u, "")).collect()
     }
 }
-fn host(u: &str) -> Option<String> { url::Url::parse(u).ok()?.host_str().map(|h| h.trim_start_matches("www.").to_string()) }
-fn item(id: i32, a: &str, b: &str, c: &str) -> Item { Item { id, a: a.into(), b: b.into(), c: c.into(), n: 0.0 } }
+pub fn host(u: &str) -> Option<String> { url::Url::parse(u).ok()?.host_str().map(|h| h.trim_start_matches("www.").to_string()) }
+fn item(id: i32, a: &str, b: &str, c: &str) -> Item { Item { id, a: a.into(), b: b.into(), c: c.into(), ..Default::default() } }
 fn list(v: Vec<Item>) -> ModelRc<Item> { ModelRc::new(VecModel::from(v)) }
 
 /// Z tego, co wpisano, robi adres albo wyszukiwanie.
@@ -79,6 +79,7 @@ pub fn shortcut(k: &str, ctrl: bool, shift: bool, alt: bool) -> Option<(&'static
         (true, false, false, "t") => ("new", 0), (true, true, false, "t") => ("reopen", 0), (true, true, false, "n") => ("private", 0),
         (true, false, false, "w") => ("close", 0), (true, false, false, "l") | (false, false, true, "d") => ("address", 0),
         (true, false, false, "r") | (false, false, false, "f5") => ("reload", 0), (true, false, false, "d") => ("star", 0),
+        (true, true, false, "b") => ("bar", 0), (true, true, false, "o") => ("panel", 6),
         (true, false, false, "h") => ("panel", 4), (true, false, false, "j") => ("panel", 3),
         (true, false, false, "tab") => ("cycle", 1), (true, true, false, "tab") => ("cycle", -1),
         (false, false, false, "f11") => ("full", 0), (false, false, true, "left") => ("back", 0), (false, false, true, "right") => ("forward", 0),
@@ -164,6 +165,7 @@ fn layout() {
     for (i, v) in [p(u.get_drag_x()), p(u.get_drag_x() + u.get_drag_w()), if u.get_fullscreen() { 0 } else { p(u.get_drag_h()) }].into_iter().enumerate() { win::DRAG[i].store(v, Relaxed); }
     u.set_maxed(u.window().is_maximized());
     with(|a| a.rect = r);
+    if with(|a| a.bar_width) != (u.window().size().width as f32 / s) as i32 { show_marks(); }
     show_active();
 }
 pub fn fullscreen(on: bool) {
@@ -233,7 +235,93 @@ fn refresh_now() {
         u.set_site(o.into());
     });
 }
-fn show_marks() { if let Some(u) = ui() { u.set_bookmarks(list(with(|a| a.marks.iter().map(|b| item(0, &b.title, &b.url, &b.title.chars().next().unwrap_or('?').to_uppercase().to_string())).collect()))); } }
+/// Pozycja paska: zakładka albo folder. `id` to numer zakładki, a dla folderu numer pierwszej w nim.
+struct Entry { id: usize, name: String, folder: bool }
+impl App {
+    fn icon(&mut self, url: &str) -> Option<slint::Image> {
+        let h = host(url)?;
+        self.icons.entry(h).or_insert_with_key(|h| marks::load_icon(h)).clone()
+    }
+    fn name(b: &Bookmark) -> String { if b.title.is_empty() { host(&b.url).unwrap_or_else(|| b.url.clone()) } else { b.title.clone() } }
+    fn bar(&self) -> Vec<Entry> {
+        let mut seen = std::collections::HashSet::new();
+        self.marks.iter().enumerate().filter_map(|(id, b)| {
+            if b.folder.is_empty() { return Some(Entry { id, name: b.title.clone(), folder: false }); }
+            let top = b.folder.split(" / ").next().unwrap_or("");
+            seen.insert(top).then(|| Entry { id, name: top.into(), folder: true })
+        }).collect()
+    }
+    fn mark_item(&mut self, id: usize, name: &str, note: &str) -> Item {
+        let url = self.marks[id].url.clone();
+        let pic = self.icon(&url);
+        Item { has_pic: pic.is_some(), pic: pic.unwrap_or_default(), ..item(id as i32, name, &url, note) }
+    }
+}
+/// Ikonę zapamiętuje tylko dla stron z zakładek i nigdy z karty prywatnej.
+pub fn keep_icon(id: i32, w: u32, h: u32, px: &str) {
+    use base64::Engine as _;
+    let ok = with(|a| {
+        let t = a.tab(id).filter(|t| !t.private && t.icon.is_some())?;
+        let (n, pic) = (host(&t.url)?, t.icon.clone());
+        if !a.marks.iter().any(|b| host(&b.url).as_deref() == Some(n.as_str())) { return None; }
+        a.icons.insert(n.clone(), pic);
+        Some(n)
+    });
+    let Some(n) = ok else { return };
+    if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(px) { marks::save_icon(&n, w, h, &b); }
+    show_marks();
+}
+fn save_marks() {
+    with(|a| { a.sig += 1; store::save("zakladki.json", &a.marks); });
+    show_marks(); refresh();
+}
+fn show_marks() {
+    let Some(u) = ui() else { return };
+    let width = u.window().size().width as f32 / u.window().scale_factor();
+    let (bar, dials, all, more, total, on) = with(|a| {
+        a.bar_width = width as i32;
+        let e = a.bar();
+        let w: Vec<f32> = win::text_widths(&e.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()).into_iter().map(|t| if t == 0.0 { 32.0 } else { (t.ceil() + 40.0).min(170.0) }).collect();
+        // Najpierw próba bez przycisku », a gdy się nie mieści, z miejscem na niego.
+        let fit = |room: f32| { let mut x = 0.0; w.iter().take_while(|w| { x += **w + 2.0; x <= room }).count() };
+        let mut n = fit(width - 62.0);
+        if n < e.len() { n = fit(width - 98.0); }
+        a.bar_shown = n;
+        let bar: Vec<Item> = e.iter().take(n).zip(&w).map(|(e, w)| {
+            let i = if e.folder { item(e.id as i32, &e.name, "", "folder") } else { a.mark_item(e.id, &e.name, "") };
+            Item { n: *w, ..i }
+        }).collect();
+        let links: Vec<usize> = e.iter().filter(|e| !e.folder).map(|e| e.id).take(16).collect();
+        let dials: Vec<Item> = links.into_iter().map(|i| { let n = App::name(&a.marks[i]); a.mark_item(i, &n, &n.chars().next().unwrap_or('?').to_uppercase().to_string()) }).collect();
+        let q = a.find_mark.to_lowercase();
+        let hit: Vec<usize> = a.marks.iter().enumerate().filter(|(_, b)| q.is_empty() || b.title.to_lowercase().contains(&q) || b.url.to_lowercase().contains(&q) || b.folder.to_lowercase().contains(&q)).map(|(i, _)| i).collect();
+        let all: Vec<Item> = hit.into_iter().map(|i| { let (n, f) = (App::name(&a.marks[i]), a.marks[i].folder.clone()); a.mark_item(i, &n, &f) }).collect();
+        (bar, dials, all, n < e.len(), a.marks.len(), a.set.bar)
+    });
+    u.set_bookmarks(list(bar)); u.set_dials(list(dials)); u.set_marks(list(all)); u.set_more_marks(more); u.set_marks_total(total as i32); u.set_show_bar(on);
+}
+/// Rozwijane menu z zakładkami: folder albo to, co nie zmieściło się na pasku.
+fn marks_menu(v: Vec<(String, Pick)>) {
+    let t: Vec<String> = v.iter().map(|(t, _)| { let mut s: String = t.chars().take(60).collect(); if s.len() < t.len() { s.push('…'); } if s.is_empty() { " ".into() } else { s } }).collect();
+    let Some((_, p)) = win::menu(&t).checked_sub(1).and_then(|i| v.into_iter().nth(i)) else { return };
+    match p { Pick::Mark(i) => act("mark-go", i as i32), Pick::Folder(f) => marks_menu(folder(&f)) }
+}
+enum Pick { Mark(usize), Folder(String) }
+/// Zawartość folderu: podfoldery na górze, potem strony.
+fn folder(f: &str) -> Vec<(String, Pick)> {
+    with(|a| {
+        let (deep, mut subs) = (format!("{f} / "), Vec::<String>::new());
+        for b in &a.marks { if let Some(n) = b.folder.strip_prefix(&deep).and_then(|r| r.split(" / ").next()) && !subs.iter().any(|s| s == n) { subs.push(n.into()); } }
+        subs.into_iter().map(|n| (format!("{n}  ›"), Pick::Folder(format!("{deep}{n}"))))
+            .chain(a.marks.iter().enumerate().filter(|(_, b)| b.folder == f).map(|(i, b)| (App::name(b), Pick::Mark(i)))).collect()
+    })
+}
+fn import_marks(r: Result<Vec<Bookmark>, String>) {
+    match r {
+        Ok(v) => { let (n, skip) = with(|a| { a.icons.clear(); marks::merge(&mut a.marks, v) }); save_marks(); note(&format!("Zakładki dodane: {n}, pominięte powtórzenia: {skip}.")); }
+        Err(e) => note(&e),
+    }
+}
 fn show_passwords() {
     let (v, n, csv) = with(|a| {
         let q = a.find_pass.to_lowercase();
@@ -250,7 +338,7 @@ fn show_prefs() {
     let Some(u) = ui() else { return };
     with(|a| {
         let s = &a.set;
-        u.set_prefs(Prefs { tint: s.tint, search: s.search, ads: s.ads, cookies: s.cookies, gpu: s.gpu, sleep: s.sleep, restore: s.restore, dark: s.dark });
+        u.set_prefs(Prefs { tint: s.tint, search: s.search, ads: s.ads, cookies: s.cookies, gpu: s.gpu, sleep: s.sleep, restore: s.restore, dark: s.dark, bar: s.bar });
         u.global::<Theme>().set_tint(s.tint);
         u.set_gpu(if a.gpu_on { "wł." } else { "wył." }.into());
         let c = &a.account;
@@ -268,12 +356,13 @@ fn pref(k: &str, v: i32) {
     let on = v != 0;
     with(|a| { match k {
         "tint" => a.set.tint = v, "search" => a.set.search = v, "ads" => a.set.ads = on, "cookies" => a.set.cookies = on, "gpu" => a.set.gpu = on,
-        "sleep" => a.set.sleep = v, "restore" => a.set.restore = on, "dark" => a.set.dark = on,
+        "sleep" => a.set.sleep = v, "restore" => a.set.restore = on, "dark" => a.set.dark = on, "bar" => a.set.bar = on,
         "acc-pass" => { a.account.with_passwords = on; a.account.save(); } "acc-hist" => { a.account.with_history = on; a.account.save(); }
         _ => {}
     } a.sig += 1; a.dirty = true; });
     match k {
         "cookies" => start_ads(true),
+        "bar" => show_marks(),
         "dark" => for v in with(|a| a.tabs.iter().map(|t| t.view).chain([0]).collect::<Vec<_>>()) { web::dark(v, on); },
         "ads" => { if on && web::without_lists() { web::restart(); } else { web::shield(); } }
         _ => {}
@@ -344,14 +433,26 @@ pub fn act(name: &str, n: i32) {
         "quit" => { with(|a| a.save()); let _ = slint::quit_event_loop(); }
         "panel" => {
             if let Some(u) = ui() { u.set_panel(if u.get_panel() == n { 0 } else { n }); }
-            match n { 2 => show_passwords(), 4 => show_history(), _ => show_prefs() }
+            match n { 2 => show_passwords(), 4 => show_history(), 6 => show_marks(), _ => show_prefs() }
         }
         "star" => {
             with(|a| { let Some((u, t)) = a.cur().filter(|t| !t.url.is_empty()).map(|t| (t.url.clone(), t.title.clone())) else { return };
-                if let Some(i) = a.marks.iter().position(|b| b.url == u) { a.marks.remove(i); } else { a.marks.push(Bookmark { title: if t.is_empty() { host(&u).unwrap_or_default() } else { t }, url: u }); }
-                a.sig += 1; store::save("zakladki.json", &a.marks); });
-            show_marks(); refresh();
+                if let Some(i) = a.marks.iter().position(|b| b.url == u) { a.marks.remove(i); } else { a.marks.push(Bookmark { title: if t.is_empty() { host(&u).unwrap_or_default() } else { t }, url: u, folder: String::new() }); }
+            });
+            save_marks();
         }
+        "bar" => { let on = with(|a| a.set.bar); pref("bar", !on as i32); }
+        "mark-go" => if let Some(u) = with(|a| a.marks.get(n as usize).map(|b| b.url.clone())) { go(&u); },
+        "mark-tab" => if let Some(u) = with(|a| a.marks.get(n as usize).map(|b| b.url.clone())) { new_tab("", false, true); go(&u); },
+        "mark-folder" => if let Some(f) = with(|a| a.marks.get(n as usize).and_then(|b| b.folder.split(" / ").next().map(String::from))) { marks_menu(folder(&f)); },
+        "mark-more" => { let v = with(|a| { let s = a.bar_shown; a.bar().into_iter().skip(s).map(|e| if e.folder { (format!("{}  ›", e.name), Pick::Folder(e.name)) } else { (App::name(&a.marks[e.id]), Pick::Mark(e.id)) }).collect() }); marks_menu(v); }
+        "mark-menu" => match win::menu(&["Otwórz w nowej karcie".into(), "Na początek paska".into(), String::new(), "Usuń".into()]) { 1 => act("mark-tab", n), 2 => act("mark-first", n), 4 => act("mark-del", n), _ => {} },
+        "mark-first" => { with(|a| if (n as usize) < a.marks.len() { let mut b = a.marks.remove(n as usize); b.folder.clear(); a.marks.insert(0, b); }); save_marks(); }
+        "mark-del" => { with(|a| if (n as usize) < a.marks.len() { a.marks.remove(n as usize); }); save_marks(); }
+        "marks-edge" => import_marks(marks::from_edge()),
+        "marks-html" => if let Some(p) = win::pick_file("Wybierz plik z zakładkami", "Plik HTML", "*.html;*.htm") {
+            import_marks(std::fs::read(p).map_err(|_| "Nie można odczytać pliku.".to_string()).map(|b| marks::from_html(&String::from_utf8_lossy(&b))).and_then(|v| if v.is_empty() { Err("W tym pliku nie ma zakładek.".into()) } else { Ok(v) }));
+        },
         "shield" => {
             let h = with(|a| { let h = a.cur().and_then(|t| host(&t.url))?; match a.set.shield_off.iter().position(|x| *x == h) { Some(i) => { a.set.shield_off.remove(i); } None => a.set.shield_off.push(h.clone()) } a.sig += 1; a.dirty = true; Some((a.shield(&format!("https://{h}")), h)) });
             if let Some((on, h)) = h { note(&format!("Osłona {} dla {h}.", if on { "włączona" } else { "wyłączona" })); web::shield(); if view != 0 { web::tell(view, "reload"); } }
@@ -428,7 +529,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     u.set_tabs(model.clone().into());
     APP.with(|a| *a.borrow_mut() = Some(App { ui: u.as_weak(), tabs: vec![], active: 0, next: 0, closed: vec![], model, gpu_on: set.gpu, set,
         marks: store::load("zakladki.json").unwrap_or_else(default_bookmarks), history: store::load("historia.json").unwrap_or_default(), dirty: false, vault: Vault::load(), account: sync::Account::load(),
-        busy: false, csv: None, find_pass: String::new(), find_hist: String::new(), downloads: vec![], sig: 0, synced: 0, rect: RECT::default(), queued: false }));
+        busy: false, csv: None, find_pass: String::new(), find_hist: String::new(), find_mark: String::new(), bar_shown: 0, bar_width: 0, icons: Default::default(), downloads: vec![], sig: 0, synced: 0, rect: RECT::default(), queued: false }));
     u.set_version(format!("Majestic {} (prototyp). Silnik stron: Ladybird 2026.52.1. Interfejs: Slint. Osłona: adblock-rust i listy Brave, EasyList oraz uBlock Origin.", env!("CARGO_PKG_VERSION")).into());
     u.on_act(|a, n| act(&a, n));
     u.on_go(|s| go(&s));
@@ -436,6 +537,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     u.on_layout(layout);
     u.on_set_pref(|k, v| pref(&k, v));
     u.on_filter_passwords(|s| { with(|a| a.find_pass = s.into()); show_passwords(); });
+    u.on_filter_marks(|s| { with(|a| a.find_mark = s.into()); show_marks(); });
     u.on_filter_history(|s| { with(|a| a.find_hist = s.into()); show_history(); });
     u.on_add_password(|n, p| { let ok = with(|a| { let Some(o) = a.cur().and_then(|t| vault::origin(&t.url)) else { return false }; a.vault.merge(vec![vault::Login { origin: o, user: n.into(), pass: p.into() }]); a.sig += 1; a.vault.save() }); note(if ok { "Zapisano w sejfie." } else { "Nie udało się zapisać." }); show_passwords(); });
     u.on_create_account(|n, p| { let ok = with(|a| { a.account.nick = n.trim().into(); a.account.pass = p.into(); a.account.save() }); if !ok { with(|a| a.account = sync::Account::load()); } show_prefs(); note(if ok { "Konto Majestic gotowe." } else { "Nie udało się zapisać konta." }); ok });
@@ -465,6 +567,7 @@ fn start() {
     let h = u.window().window_handle();
     let Some(RawWindowHandle::Win32(w)) = h.window_handle().ok().map(|h| h.as_raw()) else { Timer::single_shot(Duration::from_millis(5), start); return };
     win::frame(HWND(w.hwnd.get() as *mut _));
+    win::dark_menus();
     layout();
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let old: Vec<String> = if with(|a| a.set.restore) { store::load("karty.json").unwrap_or_default() } else { vec![] };
