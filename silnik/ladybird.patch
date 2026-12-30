@@ -210,19 +210,3 @@ index 00000000..b78b6ed1
 +        was_checked && status.dwError == 0
 +    }
 +}
-diff --git a/UI/CMakeLists.txt b/UI/CMakeLists.txt
-index 62822d11..d4c55bc3 100644
---- a/UI/CMakeLists.txt
-+++ b/UI/CMakeLists.txt
-@@ -244,6 +244,11 @@ if (WIN32)
-     list(APPEND run_environment "LADYBIRD_ATTACH_CONSOLE=1")
- endif()
- 
-+# Majestic
-+if (WIN32 AND DEFINED ENV{MAJESTIC_SILNIK})
-+    add_subdirectory("$ENV{MAJESTIC_SILNIK}" majestic)
-+endif()
-+
- add_custom_target(run
-     COMMAND "${CMAKE_COMMAND}" -E env ${run_environment} "$<TARGET_FILE:ladybird>" $ENV{LAGOM_ARGS}
-     USES_TERMINAL

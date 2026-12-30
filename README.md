@@ -15,15 +15,24 @@ Potrzebny jest 64-bitowy Windows 11 i procesor z SSE4.2. Program nie ma podpisu 
 
 ## Jak to działa
 
-`Majestic.exe` uruchamia `silnik/bin/majestic-silnik.exe` i rozmawia z nim wierszami JSON. Ten łącznik (`silnik/silnik.cpp`) jest interfejsem dla procesów Ladybirda, a strona ma własne okno wewnątrz okna Majestic. Awaria silnika nie zamyka przeglądarki.
+`Majestic.exe` uruchamia `silnik/bin/majestic-silnik.exe` i rozmawia z nim wierszami JSON. Ten łącznik (`silnik/src`) jest interfejsem dla procesów Ladybirda, a strona ma własne okno wewnątrz okna Majestic. Awaria silnika nie zamyka przeglądarki.
+
+Cały kod Majestic jest w Rust, a wygląd okna w Slint. Sam Ladybird jest osobnym projektem w C++ i Rust, z niewielką łatką `silnik/ladybird.patch`.
 
 ## Budowanie
 
-1. Pobierz źródła Ladybirda w wersji 2026.52.1 i nałóż łatkę: `git apply <majestic>/silnik/ladybird.patch`.
-2. Ustaw zmienną `MAJESTIC_SILNIK` na folder `silnik` i zbuduj cel `majestic-silnik` oraz usługi `ladybird-*`.
-3. `cargo build --release`
-4. `python silnik/pakuj.py <Build/release Ladybirda> <folder programu>/silnik <llvm-readobj>` i skopiuj obok `Majestic.exe`.
-5. Wersja portable: skonfiguruj Ladybirda z `-DLADYBIRD_BASELINE_CPU_TARGET=ON`, inaczej silnik zadziała tylko na takim samym procesorze, a potem uruchom `python silnik/portable.py`.
+1. Pobierz źródła Ladybirda w wersji 2026.52.1, nałóż łatkę (`git apply <majestic>/silnik/ladybird.patch`) i zbuduj cele `ladybird-*` według jego instrukcji. Dla wersji portable skonfiguruj go z `-DLADYBIRD_BASELINE_CPU_TARGET=ON`, inaczej silnik zadziała tylko na takim samym procesorze.
+2. `cargo build --release`
+3. Silnik obok `Majestic.exe`:
+
+```
+cargo run --manifest-path narzedzia/Cargo.toml -- zbierz <Build/release Ladybirda> <folder programu>/silnik
+cargo run --manifest-path narzedzia/Cargo.toml -- silnik <źródła Ladybirda> <folder programu>/silnik
+```
+
+4. ZIP portable: polecenie `portable` tego samego narzędzia. Uruchomione bez argumentów wypisuje pomoc.
+
+Biblioteki Ladybirda używane przez łącznik potrzebują przy budowaniu Pythona, tak jak sam Ladybird. Zmienna `LADYBIRD_PYTHON` wskazuje, którego. `silnik/protokol.txt` pilnuje zgodności: gdy nowa wersja Ladybirda zmieni używane wiadomości, budowanie zatrzyma się i pokaże, które.
 
 Ścieżka programu powinna być krótka, bo Windows ucina ścieżki dłuższe niż 260 znaków. Dane użytkownika są w `%LOCALAPPDATA%\Majestic` (zmienna `MAJESTIC_DATA` wskazuje inny folder, też krótki). `MAJESTIC_SILNIK_EXE` wskazuje inny łącznik, a `MAJESTIC_LOG` plik dziennika silnika.
 
