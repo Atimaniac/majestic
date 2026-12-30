@@ -1,6 +1,6 @@
 //! Pliki użytkownika: ustawienia, zakładki, historia, sesja. Wszystko w jednym folderze.
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fs, io::Write, path::{Path, PathBuf}, sync::OnceLock};
+use std::{collections::HashMap, fs, hash::{DefaultHasher, Hash, Hasher}, io::Write, path::{Path, PathBuf}, sync::{OnceLock, mpsc}};
 
 pub fn dir() -> &'static Path {
     static D: OnceLock<PathBuf> = OnceLock::new();
@@ -85,8 +85,40 @@ pub fn load<T: DeserializeOwned>(name: &str) -> Option<T> {
         Err(_) => { let _ = fs::rename(&p, p.with_extension("uszkodzony")); None }
     }
 }
-pub fn save<T: Serialize>(name: &str, v: &T) {
-    if let Ok(b) = serde_json::to_vec_pretty(v) { let _ = write(&dir().join(name), &b); }
+enum Job { Write(PathBuf, Box<dyn FnOnce() -> Option<Vec<u8>> + Send>), Flush(mpsc::Sender<()>) }
+/// Dysk potrafi zatrzymać zapis na dziesiątki milisekund, więc robi to osobny wątek, po kolei.
+fn writer() -> &'static mpsc::Sender<Job> {
+    static W: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+    W.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut last = HashMap::<PathBuf, u64>::new();
+            for j in rx {
+                match j {
+                    Job::Write(p, make) => {
+                        let Some(b) = make() else { continue };
+                        // Bez zmian w treści nie ma po co ruszać dysku.
+                        let mut h = DefaultHasher::new();
+                        b.hash(&mut h);
+                        let h = h.finish();
+                        if last.get(&p) != Some(&h) && write(&p, &b).is_ok() { last.insert(p, h); }
+                    }
+                    Job::Flush(done) => { let _ = done.send(()); }
+                }
+            }
+        });
+        tx
+    })
+}
+/// Zapisuje w tle. Kolejne zapisy zachowują kolejność.
+pub fn save<T: Serialize + Send + 'static>(name: &str, v: T) {
+    let _ = writer().send(Job::Write(dir().join(name), Box::new(move || serde_json::to_vec(&v).ok())));
+}
+pub fn save_bytes(p: PathBuf, b: Vec<u8>) { let _ = writer().send(Job::Write(p, Box::new(move || Some(b)))); }
+/// Czeka, aż wszystko trafi na dysk. Potrzebne tylko przed końcem programu.
+pub fn flush() {
+    let (tx, rx) = mpsc::channel();
+    if writer().send(Job::Flush(tx)).is_ok() { let _ = rx.recv_timeout(std::time::Duration::from_secs(10)); }
 }
 /// Zapis przez plik tymczasowy, żeby przerwany zapis nie zniszczył danych.
 pub fn write(p: &Path, b: &[u8]) -> std::io::Result<()> {
@@ -111,4 +143,13 @@ fn data_folder() {
     assert!(problem(&d).is_none_or(|p| p.contains("za długą")));
     assert!(problem(Path::new(&format!("C:\\{}", "a".repeat(LONGEST)))).is_some_and(|p| p.contains("za długą")));
     assert!(problem(Path::new("Q:\\brak")).is_some_and(|p| p.contains("zapisywać")));
+}
+
+#[cfg(test)]
+#[test]
+fn background_writes_keep_order() {
+    let p = std::env::temp_dir().join("mj-zapis.json");
+    for i in 0..50 { save_bytes(p.clone(), format!("{i}").into_bytes()); }
+    flush();
+    assert_eq!(fs::read(&p).unwrap(), b"49");
 }

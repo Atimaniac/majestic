@@ -15,8 +15,8 @@ struct Download { id: i32, path: PathBuf, got: i64, all: i64, state: i32, op: u6
 pub struct App {
     ui: Weak<Main>,
     pub tabs: Vec<Tab>, active: i32, next: i32, closed: Vec<String>, model: Rc<VecModel<TabInfo>>,
-    pub set: Settings, marks: Vec<Bookmark>, history: Vec<Visit>, pub dirty: bool, pub gpu_on: bool,
-    vault: Vault, account: sync::Account, busy: bool, csv: Option<PathBuf>, find_pass: String, find_hist: String, find_mark: String, bar_shown: usize, bar_width: i32, icons: std::collections::HashMap<String, Option<slint::Image>>,
+    pub set: Settings, marks: Vec<Bookmark>, history: Vec<Visit>, pub dirty: bool, visited: bool, pub gpu_on: bool,
+    vault: Vault, account: sync::Account, busy: bool, csv: Option<PathBuf>, find_pass: String, find_hist: String, find_mark: String, bar_shown: usize, bar_width: i32, icons: std::collections::HashMap<String, Option<slint::Image>>, icon_sums: std::collections::HashMap<String, u64>,
     downloads: Vec<Download>, sig: u32, synced: u32, rect: RECT, queued: bool,
 }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -38,13 +38,14 @@ impl App {
         }
         if self.history.len() > 10_000 { self.history.drain(..1000); }
         self.dirty = true;
+        self.visited = true;
     }
     fn save(&mut self) {
         self.dirty = false;
-        store::save("historia.json", &self.history);
-        store::save("ustawienia.json", &self.set);
-        let urls: Vec<&str> = self.tabs.iter().filter(|t| !t.private && !t.url.is_empty()).map(|t| t.url.as_str()).collect();
-        store::save("karty.json", &urls);
+        if std::mem::take(&mut self.visited) { store::save("historia.json", self.history.clone()); }
+        store::save("ustawienia.json", self.set.clone());
+        let urls: Vec<String> = self.tabs.iter().filter(|t| !t.private && !t.url.is_empty()).map(|t| t.url.clone()).collect();
+        store::save("karty.json", urls);
     }
     fn hints(&self, q: &str) -> Vec<Item> {
         let q = q.trim().to_lowercase();
@@ -264,6 +265,11 @@ pub fn keep_icon(id: i32, w: u32, h: u32, px: &str) {
         let t = a.tab(id).filter(|t| !t.private && t.icon.is_some())?;
         let (n, pic) = (host(&t.url)?, t.icon.clone());
         if !a.marks.iter().any(|b| host(&b.url).as_deref() == Some(n.as_str())) { return None; }
+        // Strony wysyłają tę samą ikonę wiele razy, a przebudowa paska kosztuje.
+        let mut s = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(px, &mut s);
+        let s = std::hash::Hasher::finish(&s);
+        if a.icon_sums.insert(n.clone(), s) == Some(s) { return None; }
         a.icons.insert(n.clone(), pic);
         Some(n)
     });
@@ -272,7 +278,7 @@ pub fn keep_icon(id: i32, w: u32, h: u32, px: &str) {
     show_marks();
 }
 fn save_marks() {
-    with(|a| { a.sig += 1; store::save("zakladki.json", &a.marks); });
+    with(|a| { a.sig += 1; store::save("zakladki.json", a.marks.clone()); });
     show_marks(); refresh();
 }
 fn show_marks() {
@@ -397,7 +403,8 @@ fn restore(p: sync::Profile) -> String {
         let total = a.set.blocked_total.max(p.settings.blocked_total);
         a.set = Settings { blocked_total: total, ..p.settings };
         for b in p.bookmarks { if !a.marks.iter().any(|m| m.url == b.url) { a.marks.push(b); } }
-        store::save("zakladki.json", &a.marks);
+        store::save("zakladki.json", a.marks.clone());
+        a.visited = true;
         for v in p.history { if !a.history.contains(&v) { a.history.push(v); } }
         a.history.sort_by_key(|v| v.time);
         let n = a.vault.merge(p.logins);
@@ -477,7 +484,7 @@ pub fn act(name: &str, n: i32) {
         "copy-user" => if let Some(t) = with(|a| a.vault.items.get(n as usize).map(|l| l.user.clone())) { win::copy_secret(&t); note("Skopiowano login."); },
         "copy-pass" => if let Some(l) = with(|a| a.vault.items.get(n as usize).cloned()) { let s = win::copy_secret(&l.pass); note("Skopiowano hasło. Schowek wyczyści się za 30 sekund."); Timer::single_shot(Duration::from_secs(30), move || win::clear_clipboard(s)); },
         "pass-del" => { with(|a| { if (n as usize) < a.vault.items.len() { a.vault.items.remove(n as usize); a.vault.save(); a.sig += 1; } }); show_passwords(); }
-        "hist-clear" => { with(|a| { a.history.clear(); a.save(); }); show_history(); }
+        "hist-clear" => { with(|a| { a.history.clear(); a.visited = true; a.save(); }); show_history(); }
         "dl-dir" => { let p = std::env::var("USERPROFILE").unwrap_or_default() + "\\Downloads"; win::shell("explorer.exe", &format!("\"{p}\"")); }
         "dl-show" => if let Some(p) = with(|a| a.downloads.iter().find(|d| d.id == n).map(|d| d.path.clone())) { win::shell("explorer.exe", &format!("/select,\"{}\"", p.display())); },
         "dl-stop" => if let Some(o) = with(|a| a.downloads.iter().find(|d| d.id == n).map(|d| d.op)) { web::tell(o, "dl-stop"); },
@@ -528,8 +535,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let model = Rc::new(VecModel::default());
     u.set_tabs(model.clone().into());
     APP.with(|a| *a.borrow_mut() = Some(App { ui: u.as_weak(), tabs: vec![], active: 0, next: 0, closed: vec![], model, gpu_on: set.gpu, set,
-        marks: store::load("zakladki.json").unwrap_or_else(default_bookmarks), history: store::load("historia.json").unwrap_or_default(), dirty: false, vault: Vault::load(), account: sync::Account::load(),
-        busy: false, csv: None, find_pass: String::new(), find_hist: String::new(), find_mark: String::new(), bar_shown: 0, bar_width: 0, icons: Default::default(), downloads: vec![], sig: 0, synced: 0, rect: RECT::default(), queued: false }));
+        marks: store::load("zakladki.json").unwrap_or_else(default_bookmarks), history: store::load("historia.json").unwrap_or_default(), dirty: false, visited: false, vault: Vault::load(), account: sync::Account::load(),
+        busy: false, csv: None, find_pass: String::new(), find_hist: String::new(), find_mark: String::new(), bar_shown: 0, bar_width: 0, icons: Default::default(), icon_sums: Default::default(), downloads: vec![], sig: 0, synced: 0, rect: RECT::default(), queued: false }));
     u.set_version(format!("Majestic {} (prototyp). Silnik stron: Ladybird 2026.52.1. Interfejs: Slint. Osłona: adblock-rust i listy Brave, EasyList oraz uBlock Origin.", env!("CARGO_PKG_VERSION")).into());
     u.on_act(|a, n| act(&a, n));
     u.on_go(|s| go(&s));
@@ -553,6 +560,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     t.start(TimerMode::Repeated, Duration::from_secs(5), tick);
     slint::run_event_loop()?;
     web::stop();
+    store::flush();
     Ok(())
 }
 /// Adresy z drugiego uruchomienia programu.
@@ -574,6 +582,8 @@ fn start() {
     for t in &old { new_tab(t, false, false); }
     outside(&args);
     if with(|a| a.set.ads) { start_ads(false); }
+    // Silnik wstaje w tle chwilę po oknie, więc pierwsza strona na niego nie czeka.
+    Timer::single_shot(Duration::from_millis(400), web::warm);
 }
 
 #[cfg(test)]

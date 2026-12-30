@@ -124,11 +124,11 @@ fn icon_path(host: &str) -> Option<PathBuf> {
 pub fn save_icon(host: &str, w: u32, h: u32, px: &[u8]) {
     let Some(p) = icon_path(host) else { return };
     let b: Vec<u8> = w.to_le_bytes().into_iter().chain(h.to_le_bytes()).chain(px.iter().copied()).collect();
-    if std::fs::read(&p).ok().as_ref() != Some(&b) { let _ = store::write(&p, &b); }
+    store::save_bytes(p, b);
 }
 pub fn load_icon(host: &str) -> Option<slint::Image> {
     let p = icon_path(host)?;
-    let Ok(b) = std::fs::read(&p) else { return slint::Image::load_from_path(&p.with_file_name(format!("{host}.png"))).ok() };
+    let Ok(b) = std::fs::read(&p) else { let p = p.with_file_name(format!("{host}.png")); return p.exists().then(|| slint::Image::load_from_path(&p).ok()).flatten() };
     let n = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
     let (w, h) = (n(0)?, n(4)?);
     if w == 0 || w > 256 || h > 256 || b.len() != 8 + (w * h * 4) as usize { return None; }

@@ -25,7 +25,6 @@ pub fn running() -> bool { P.with_borrow(|p| p.0.is_some()) }
 /// Silnik wstał, zanim pobrały się listy osłony (tylko przy pierwszym uruchomieniu).
 pub fn without_lists() -> bool { P.with_borrow(|p| p.0.as_ref().is_some_and(|p| !p.lists)) }
 
-/// Silnik rusza dopiero przy pierwszej stronie, więc sam ekran startowy zostaje lekki.
 fn start() -> Result<(), String> {
     if running() { return Ok(()); }
     let exe = exe().ok_or("Brak silnika stron: folder silnik obok Majestic.exe.")?;
@@ -59,6 +58,10 @@ fn current(turn: u32) -> bool { P.with_borrow(|p| p.0.as_ref().is_some_and(|p| p
 pub fn send(v: Value) {
     P.with_borrow_mut(|p| if let Some(p) = &mut p.0 { let _ = p.out.write_all(format!("{v}\n").as_bytes()); });
 }
+/// Uruchamia silnik przed pierwszą stroną. Bez list osłony czeka, bo z nimi musiałby wstawać drugi raz.
+pub fn warm() {
+    if !with(|a| a.set.ads && ads::paths(a.set.cookies).is_empty()) && let Err(e) = start() { note(&e); }
+}
 /// Zamyka silnik. Zerwane połączenie samo każe mu skończyć pracę.
 pub fn stop() {
     if let Some(mut p) = P.with_borrow_mut(|p| p.0.take()) {
@@ -76,7 +79,9 @@ pub fn restart() {
 pub fn open(id: i32, url: &str) {
     if let Err(e) = start() { app::failed(Some(id)); note(&e); return; }
     let private = with(|a| a.tab(id).is_some_and(|t| t.private));
-    send(json!({"c": "new", "tab": id, "url": url, "private": private, "hz": win::refresh_rate()}));
+    // Bez karty graficznej każdą klatkę maluje procesor, więc 60 na sekundę wystarczy.
+    let hz = if with(|a| a.gpu_on) { win::refresh_rate() } else { win::refresh_rate().min(60) };
+    send(json!({"c": "new", "tab": id, "url": url, "private": private, "hz": hz}));
 }
 /// Polecenie dla jednej karty, np. „reload” albo „destroy”.
 pub fn tell(view: u64, c: &str) { send(json!({"c": c, "v": view})); }

@@ -19,8 +19,10 @@
 #include <LibIPC/HandleBroker.h>
 #include <LibIPC/Transport.h>
 #include <LibMain/Main.h>
+#include <LibGfx/SharedImageBuffer.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/UIEvents/PhysicalKey.h>
+#include <LibWebView/PageBackingStores.h>
 #include <mutex>
 #include <stdio.h>
 #include <string>
@@ -40,6 +42,80 @@ static constexpr u64 page_host = 1;
 
 static void on_main(Function<void()> f) { (void)s_main->deferred_invoke(move(f)); }
 static void on_window(Function<void()> f) { PostMessageW(s_window, WM_APP + 1, 0, reinterpret_cast<LPARAM>(new Function<void()>(move(f)))); }
+
+// Obraz strony malowany bez karty graficznej. Kompozytor od razu używa swoich bitmap ponownie,
+// więc okno maluje się z własnej kopii, do której trafiają tylko zmienione fragmenty.
+class Screen {
+public:
+    void update(Gfx::Bitmap const& from, Gfx::IntSize size, Gfx::IntRect damage)
+    {
+        size = { min(size.width(), from.width()), min(size.height(), from.height()) };
+        if (size.is_empty())
+            return;
+        {
+            std::lock_guard l { m_lock };
+            if (size != m_size) {
+                if (!resize(size))
+                    return;
+                damage = { {}, size };
+            }
+            damage = damage.intersected({ {}, size });
+            if (damage.is_empty())
+                return;
+            for (int y = damage.y(); y < damage.y() + damage.height(); ++y)
+                memcpy(m_pixels + static_cast<size_t>(y) * size.width() + damage.x(), from.scanline_u8(y) + damage.x() * 4, static_cast<size_t>(damage.width()) * 4);
+        }
+        RECT r { damage.x(), damage.y(), damage.x() + damage.width(), damage.y() + damage.height() };
+        InvalidateRect(s_window, &r, FALSE);
+    }
+    void paint(HDC dc, RECT const& r)
+    {
+        std::lock_guard l { m_lock };
+        if (m_dc)
+            BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, m_dc, r.left, r.top, SRCCOPY);
+    }
+    void clear()
+    {
+        std::lock_guard l { m_lock };
+        release();
+    }
+
+private:
+    bool resize(Gfx::IntSize size)
+    {
+        release();
+        BITMAPINFO i = {};
+        i.bmiHeader = { sizeof(BITMAPINFOHEADER), size.width(), -size.height(), 1, 32, BI_RGB, 0, 0, 0, 0, 0 };
+        void* pixels = nullptr;
+        m_bitmap = CreateDIBSection(nullptr, &i, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        if (!m_bitmap)
+            return false;
+        m_dc = CreateCompatibleDC(nullptr);
+        m_before = SelectObject(m_dc, m_bitmap);
+        m_pixels = static_cast<u32*>(pixels);
+        m_size = size;
+        return true;
+    }
+    void release()
+    {
+        if (m_dc) {
+            SelectObject(m_dc, m_before);
+            DeleteDC(m_dc);
+            DeleteObject(m_bitmap);
+        }
+        m_dc = nullptr;
+        m_bitmap = nullptr;
+        m_pixels = nullptr;
+        m_size = {};
+    }
+    std::mutex m_lock;
+    HDC m_dc { nullptr };
+    HBITMAP m_bitmap { nullptr };
+    HGDIOBJ m_before { nullptr };
+    u32* m_pixels { nullptr };
+    Gfx::IntSize m_size;
+};
+static Screen s_screen;
 
 static void emit(JsonObject const& o)
 {
@@ -406,6 +482,44 @@ private:
             open(u, true, false);
     }
 
+    // Obraz bez karty graficznej: kompozytor oddaje klatki w bitmapach. Każdą trzeba zwrócić, inaczej strona stanie.
+    HashMap<u64, NonnullOwnPtr<WebView::PageBackingStores>> m_stores;
+    WebView::PageBackingStores& stores(u64 v)
+    {
+        return *m_stores.ensure(v, [] { return make<WebView::PageBackingStores>(); });
+    }
+    virtual void view_install_backing_stores(u64 v, u64 page, Vector<i32> ids, Vector<Gfx::SharedImage> images) override
+    {
+        if (ids.is_empty())
+            return;
+        auto front = ids.first();
+        if (stores(v).install(move(ids), move(images)).is_error())
+            async_release_backing_store(page, front);
+    }
+    virtual void view_add_backing_stores(u64 v, Vector<i32> ids, Vector<Gfx::SharedImage> images) override { (void)stores(v).add(move(ids), move(images)); }
+    virtual void view_retire_backing_stores(u64 v, Vector<i32> ids) override { stores(v).retire(ids); }
+    virtual void view_present_backing_store(u64 v, u64 page, i32 id, Gfx::IntSize size, double dpr) override
+    {
+        async_release_backing_store(page, stores(v).present(id, size, dpr).bitmap_id_to_release);
+    }
+    virtual void view_accept_presented_backing_store(u64 v, i32, Gfx::IntRect damage) override { draw(v, damage); }
+    virtual void view_keep_front_backing_store_as_backup(u64 v) override { stores(v).keep_front_as_backup(); }
+    virtual void view_clear_backup_backing_store(u64 v) override { stores(v).clear_backup(); }
+    virtual void view_clear_backing_stores(u64 v) override { stores(v).clear(); }
+    void draw(u64 v, Gfx::IntRect damage)
+    {
+        if (v != shown)
+            return;
+        auto s = m_stores.get(v);
+        if (!s.has_value())
+            return;
+        auto f = (*s)->displayed_frame();
+        if (!f.has_value() || !f->shared_image_buffer)
+            return;
+        if (auto b = f->shared_image_buffer->bitmap_if_present())
+            s_screen.update(*b, f->size, damage);
+    }
+
     // Obraz strony: kompozytor daje własne okno, które wkładamy do naszego.
     virtual void page_host_set_remote_layer(u64, Compositing::RemoteLayerHostHandle h) override
     {
@@ -414,6 +528,7 @@ private:
         emit(o);
         if (h.kind != Compositing::RemoteLayerHostKind::Win32ChildWindow)
             return;
+        s_screen.clear();
         auto child = reinterpret_cast<HWND>(static_cast<uintptr_t>(h.id));
         on_window([child] {
             SetParent(child, s_window);
@@ -737,6 +852,7 @@ void Engine::command(JsonObject const& o)
             async_view_set_wants_frame_notifications(v, false);
             async_page_host_show_view(page_host, v);
             async_active_view_changed(v);
+            draw(v, { {}, size });
         } else {
             async_page_host_show_view(page_host, {});
         }
@@ -779,6 +895,7 @@ void Engine::command(JsonObject const& o)
             async_page_host_show_view(page_host, {});
         }
         async_destroy_view(v);
+        m_stores.remove(v);
     } else if (c == "pids") {
         JsonArray a;
         for (auto const& p : process_snapshots())
@@ -1006,8 +1123,13 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
-        ValidateRect(w, nullptr);
+    {
+        PAINTSTRUCT s;
+        auto dc = BeginPaint(w, &s);
+        s_screen.paint(dc, s.rcPaint);
+        EndPaint(w, &s);
         return 0;
+    }
     case WM_DESTROY:
         // Okno Majestic zniknęło, więc silnik nie ma już dla kogo działać.
         on_main([] { Core::EventLoop::current().quit(0); });
