@@ -50,22 +50,27 @@ fn update() -> Option<()> {
     let get = |u: &str| agent.get(u).call().ok()?.body_mut().with_config().limit(LIMIT).read_to_vec().ok();
     let want = wanted(&get(RECORDS)?)?;
     let old = fs::read(source()).unwrap_or_default();
-    let have: HashMap<String, &[u8]> = split(&old).into_iter().map(|f| (hex(f), f)).collect();
-    let mut new = vec![];
+    let old_filters: Vec<(String, &[u8])> = split(&old).into_iter().map(|f| (hex(f), f)).collect();
+    if !lists().is_empty() && old_filters.iter().map(|f| &f.0).eq(want.iter().map(|f| &f.hash)) {
+        // Nic nowego. Data pliku mówi, kiedy ostatnio udało się sprawdzić, więc wystarczy ją zmienić.
+        return fs::File::options().write(true).open(source()).and_then(|f| f.set_modified(std::time::SystemTime::now())).ok();
+    }
+    let have: HashMap<String, &[u8]> = old_filters.into_iter().collect();
+    let mut new = Vec::with_capacity(want.iter().map(|f| f.size as usize + 4).sum());
     for f in &want {
         let got;
         let b = match have.get(&f.hash) { Some(b) => *b, None => { got = get(&format!("{FILES}{}", f.location)).filter(|b| hex(b) == f.hash)?; &got } };
         new.extend((b.len() as u32).to_le_bytes());
         new.extend(b);
     }
-    let changed = new != old;
-    if changed || lists().is_empty() {
-        let b = flat(&split(&new))?;
-        crate::store::write(&folder().join(format!("{:012}.crl", crate::store::now())), &b).ok()?;
-        // Używanej jeszcze nie da się usunąć. Zniknie następnym razem.
-        for p in lists().iter().rev().skip(1) { let _ = fs::remove_file(p); }
-    }
-    // Data tego pliku mówi, kiedy ostatnio udało się sprawdzić.
+    // Te listy mają po kilkadziesiąt MB, więc naraz jest w pamięci tylko to, co potrzebne.
+    drop(have);
+    drop(old);
+    let parts = flat(&split(&new))?;
+    crate::store::write_parts(&folder().join(format!("{:012}.crl", crate::store::now())), &parts.each_ref().map(|p| &p[..])).ok()?;
+    drop(parts);
+    // Używanej jeszcze nie da się usunąć. Zniknie następnym razem.
+    for p in lists().iter().rev().skip(1) { let _ = fs::remove_file(p); }
     crate::store::write(&source(), &new).ok()
 }
 /// Od najstarszej.
@@ -76,8 +81,11 @@ fn lists() -> Vec<PathBuf> {
 }
 
 /// Przepisuje filtry do jednego pliku, który silnik czyta bez wczytywania (revocation_list.rs w ladybird.patch).
-fn flat(filters: &[&[u8]]) -> Option<Vec<u8>> {
-    let (mut periods, mut issuers, mut columns, mut words, mut exceptions) = (vec![], vec![], vec![], vec![], vec![]);
+/// Oddaje kolejne części pliku: tablice, słowa filtrów i wyjątki.
+fn flat(filters: &[&[u8]]) -> Option<[Vec<u8>; 3]> {
+    let (mut periods, mut issuers, mut columns, mut exceptions) = (vec![], vec![], vec![], vec![]);
+    // Słowa zajmują prawie cały filtr. Zapas mieści dopełnienie kolumn.
+    let mut words: Vec<u8> = Vec::with_capacity(filters.iter().map(|f| f.len()).sum::<usize>() * 9 / 8);
     for (n, f) in filters.iter().enumerate() {
         let c = CRLiteClubcard::from_bytes(f).ok()?;
         let c = c.as_ref();
@@ -85,8 +93,8 @@ fn flat(filters: &[&[u8]]) -> Option<Vec<u8>> {
         // Kolumna 0 to dokładna część filtru, a po niej są przybliżone.
         let first = columns.len() as u64;
         for w in std::iter::once(&c.exact_filter).chain(&c.approx_filter) {
-            columns.push([words.len() as u64, w.len() as u64]);
-            words.extend_from_slice(w);
+            columns.push([words.len() as u64 / 8, w.len() as u64]);
+            for x in w { words.extend(x.to_le_bytes()); }
         }
         for (k, e) in &c.index {
             if e.approx_filter_rank > c.approx_filter.len() { return None; }
@@ -100,15 +108,13 @@ fn flat(filters: &[&[u8]]) -> Option<Vec<u8>> {
     issuers.sort();
     let mut b = b"MAJCRL01".to_vec();
     let mut put = |v: &[u64]| for x in v { b.extend(x.to_le_bytes()); };
-    put(&[periods.len(), issuers.len(), columns.len(), words.len(), exceptions.len()].map(|n| n as u64));
+    put(&[periods.len(), issuers.len(), columns.len(), words.len() / 8, exceptions.len()].map(|n| n as u64));
     // Klucz to pierwsze 32 bajty każdego wpisu.
     let key = |k: [u8; 32]| -> [u64; 4] { std::array::from_fn(|i| u64::from_le_bytes(k[i * 8..][..8].try_into().unwrap())) };
     for (k, v) in periods { put(&key(k)); put(&v); }
     for (k, n, v) in issuers { put(&key(k)); put(&[n]); put(&v); }
     for c in columns { put(&c); }
-    put(&words);
-    b.extend(exceptions);
-    Some(b)
+    Some([b, words, exceptions])
 }
 
 /// Dba w tle o świeżą listę przez cały czas działania programu.
@@ -137,8 +143,13 @@ mod tests {
     #[ignore]
     fn downloads() {
         update().unwrap();
+        let whole = flat(&split(&fs::read(source()).unwrap())).unwrap().concat();
+        assert!(fs::read(lists().last().unwrap()).unwrap() == whole);
+        let before = (lists(), fs::metadata(source()).unwrap().modified().unwrap());
         let t = std::time::Instant::now();
         update().unwrap();
-println!("{:?}, ponownie {:?}", lists().iter().map(|p| fs::metadata(p).unwrap().len()).collect::<Vec<_>>(), t.elapsed());
+        // Bez zmian zostaje ten sam plik, a przesuwa się tylko data sprawdzenia.
+        assert!(lists() == before.0 && fs::metadata(source()).unwrap().modified().unwrap() > before.1);
+        println!("{:?}, ponownie {:?}", lists().iter().map(|p| fs::metadata(p).unwrap().len()).collect::<Vec<_>>(), t.elapsed());
     }
 }

@@ -139,11 +139,13 @@ pub fn flush() {
     if writer().send(Job::Flush(tx)).is_ok() { let _ = rx.recv_timeout(std::time::Duration::from_secs(10)); }
 }
 /// Zapis przez plik tymczasowy, żeby przerwany zapis nie zniszczył danych.
-pub fn write(p: &Path, b: &[u8]) -> std::io::Result<()> {
+pub fn write(p: &Path, b: &[u8]) -> std::io::Result<()> { write_parts(p, &[b]) }
+/// To samo dla pliku z kilku części, bez składania ich najpierw w pamięci.
+pub fn write_parts(p: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
     if let Some(d) = p.parent() { fs::create_dir_all(d)?; }
     let t = p.with_extension("tmp");
     let mut f = fs::File::create(&t)?;
-    f.write_all(b)?;
+    for b in parts { f.write_all(b)?; }
     f.sync_all()?;
     drop(f);
     fs::rename(&t, p)

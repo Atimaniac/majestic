@@ -29,6 +29,7 @@ view_content_blocking_change(u64 view_id, WebView::ContentBlockingSnapshot snaps
 view_cursor_change(u64 view_id, Gfx::Cursor cursor) =|
 view_did_present_frame_in_remote_layer(u64 view_id, Gfx::IntSize size, double device_pixel_ratio) =|
 view_exit_fullscreen_window(u64 view_id) =|
+view_find_in_page(u64 view_id, size_t current_match_index, Optional<size_t> total_match_count) =|
 view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon, Optional<URL::URL> icon_url, Vector<URL::URL> redirect_sources) =|
 view_finish_handling_key_event(u64 view_id, u64 input_id, Web::KeyEvent event) =|
 view_finish_handling_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event, Web::EventResult result) =|
@@ -105,6 +106,10 @@ view_enqueue_key_event(u64 view_id, u64 input_id, Web::KeyEvent event) =|
 view_enqueue_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event) =|
 view_exit_fullscreen(u64 view_id) =|
 view_file_picker_closed(u64 view_id, u64 picker_id, Vector<Web::HTML::SelectedFile> selected_files) =|
+view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
+view_find_in_page_end(u64 view_id) =|
+view_find_in_page_next_match(u64 view_id) =|
+view_find_in_page_previous_match(u64 view_id) =|
 view_load(u64 view_id, Optional<URL::URL> url, Web::Bindings::NavigationHistoryBehavior history_behavior) =|
 view_open_url_in_new_tab(u64 view_id, URL::URL url, Web::HTML::ActivateTab activate_tab) =|
 view_paste(u64 view_id, Web::Clipboard::PasteMode paste_mode) =|
@@ -123,6 +128,7 @@ view_set_system_visibility_state(u64 view_id, Web::HTML::VisibilityState visibil
 view_set_viewport(u64 view_id, Web::DevicePixelSize size, double device_pixel_ratio) =|
 view_set_wants_frame_notifications(u64 view_id, bool wants_frame_notifications) =|
 view_stop_loading(u64 view_id) =|
+view_toggle_page_mute_state(u64 view_id) =|
 view_traverse_the_history_by_delta(u64 view_id, i32 delta) =|
 view_undo(u64 view_id) =|
 view_zoom_in(u64 view_id) =|

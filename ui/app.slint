@@ -2,7 +2,7 @@ import { Theme, T, Icon, IconBtn, Field } from "theme.slint";
 import { Start, Item } from "start.slint";
 import { Panel, Prefs, Account } from "panels.slint";
 export { Theme }
-export struct TabInfo { id: int, title: string, icon: image, has-icon: bool, loading: bool, asleep: bool, audio: bool, private: bool }
+export struct TabInfo { id: int, title: string, icon: image, has-icon: bool, loading: bool, asleep: bool, audio: bool, muted: bool, pinned: bool, private: bool }
 
 export component Main inherits Window {
     title: "Majestic";
@@ -14,6 +14,11 @@ export component Main inherits Window {
 
     in property <[TabInfo]> tabs;
     in property <int> active;
+    in property <int> pins;
+    in-out property <bool> finding;
+    in-out property <string> find-text <=> fi.text;
+    in property <string> found;
+    in property <bool> found-none;
     in property <string> url;
     in property <bool> secure;
     in property <bool> loading;
@@ -60,6 +65,7 @@ export component Main inherits Window {
     callback act(string, int);
     callback go(string);
     callback typed(string);
+    callback find(string);
     callback set-pref(string, int);
     callback filter-passwords(string);
     callback filter-marks(string);
@@ -87,6 +93,7 @@ export component Main inherits Window {
     changed drag-w => { layout(); }
 
     public function focus-address() { addr.focus(); addr.select-all(); }
+    public function focus-find() { fi.focus(); fi.select-all(); }
     public function blur() { scope.focus(); hint-index = -1; }
 
     scope := FocusScope {
@@ -100,21 +107,27 @@ export component Main inherits Window {
                     Rectangle { width: 48px; Image { source: @image-url("../assets/logo.png"); x: 13px; width: 24px; height: 24px; } }
                     for t in root.tabs : Rectangle {
                         property <bool> cur: t.id == root.active;
-                        width: max(46px, min(210px, (root.width - 330px) / root.tabs.length));
+                        width: t.pinned ? 46px : max(46px, min(210px, (root.width - 330px - root.pins * 46px) / max(1, root.tabs.length - root.pins)));
                         background: transparent;
-                        accessible-role: tab; accessible-label: t.title; accessible-action-default => { root.act("tab", t.id); }
+                        accessible-role: tab; accessible-label: t.title + (t.pinned ? ", przypięta" : "") + (t.muted ? ", wyciszona" : ""); accessible-action-default => { root.act("tab", t.id); }
                         Rectangle { x: 2px; y: 5px; width: parent.width - 4px; height: parent.height - 9px; border-radius: 10px; background: cur ? Theme.raised : ta.has-hover ? Theme.glow : transparent; border-width: cur ? 1px : 0px; border-color: Theme.faint;
                             if cur : Rectangle { y: parent.height - 2px; width: 26px; height: 2px; border-radius: 1px; background: Theme.accent; } }
                         ta := TouchArea {
                             clicked => { root.act("tab", t.id); }
-                            pointer-event(e) => { if e.button == PointerEventButton.middle && e.kind == PointerEventKind.up { root.act("tab-close", t.id); } }
+                            pointer-event(e) => { if e.button == PointerEventButton.middle && e.kind == PointerEventKind.up { root.act("tab-middle", t.id); } if e.button == PointerEventButton.right && e.kind == PointerEventKind.up { root.act("tab-menu", t.id); } }
                         }
                         if t.has-icon && !t.loading : Image { x: 14px; width: 16px; height: 16px; source: t.icon; opacity: t.asleep ? 0.4 : 1; }
                         if !t.has-icon || t.loading : Icon { x: 14px; width: 16px; text: t.loading ? "\u{e895}" : t.private ? "\u{e727}" : "\u{e774}"; opacity: t.asleep ? 0.4 : 0.9; }
-                        T { x: 38px; width: max(0px, parent.width - (t.audio ? 88px : 70px)); text: t.title; opacity: t.asleep ? 0.45 : cur ? 1 : 0.75; }
-                        if t.audio : Icon { x: parent.width - 46px; width: 16px; text: "\u{e767}"; font-size: 12px; }
-                        if cur || ta.has-hover || cl.has-hover : Rectangle { x: parent.width - 28px; y: 9px; width: 20px; height: 20px; border-radius: 6px; background: cl.has-hover ? Theme.faint : transparent; Icon { text: "\u{e711}"; font-size: 10px; } }
-                        cl := TouchArea { x: parent.width - 28px; y: 9px; width: 20px; height: 20px; clicked => { root.act("tab-close", t.id); } }
+                        if !t.pinned : T { x: 38px; width: max(0px, parent.width - (t.audio || t.muted ? 88px : 70px)); text: t.title; opacity: t.asleep ? 0.45 : cur ? 1 : 0.75; }
+                        if (t.audio || t.muted) && t.pinned : Icon { x: 26px; y: 20px; width: 12px; height: 12px; text: t.muted ? "\u{e74f}" : "\u{e767}"; font-size: 9px; color: Theme.accent; }
+                        if (t.audio || t.muted) && !t.pinned : Rectangle {
+                            x: parent.width - 48px; y: 9px; width: 20px; height: 20px; border-radius: 6px; background: au.has-hover ? Theme.faint : transparent;
+                            accessible-role: button; accessible-label: t.muted ? "Włącz dźwięk" : "Wycisz"; accessible-action-default => { root.act("mute", t.id); }
+                            Icon { text: t.muted ? "\u{e74f}" : "\u{e767}"; font-size: 12px; }
+                            au := TouchArea { clicked => { root.act("mute", t.id); } }
+                        }
+                        if !t.pinned && (cur || ta.has-hover || cl.has-hover) : Rectangle { x: parent.width - 28px; y: 9px; width: 20px; height: 20px; border-radius: 6px; background: cl.has-hover ? Theme.faint : transparent; Icon { text: "\u{e711}"; font-size: 10px; } }
+                        cl := TouchArea { x: parent.width - 28px; y: 9px; width: t.pinned ? 0px : 20px; height: 20px; clicked => { root.act("tab-close", t.id); } }
                     }
                     VerticalLayout { alignment: center; padding-left: 4px; IconBtn { icon: "\u{e710}"; label: "Nowa karta"; clicked => { root.act("new", 0); } } }
                     drag := Rectangle { horizontal-stretch: 1; }
@@ -212,6 +225,35 @@ export component Main inherits Window {
                 if root.hints.length == 0 : IconBtn { x: parent.width - 42px; y: 1px; icon: "\u{e728}"; label: "Zakładki i import"; on: root.panel == 6; clicked => { root.act("panel", 6); } }
             }
             if !root.fullscreen : Rectangle { height: 1px; background: root.loading ? Theme.accent : Theme.faint; }
+            // Osobny pasek, a nie okienko nad stroną: stronę rysuje własne okno silnika, które zasłoniłoby wszystko pod sobą.
+            Rectangle {
+                height: root.finding ? 40px : 0px; visible: root.finding; clip: true; background: Theme.panel;
+                HorizontalLayout {
+                    alignment: start; padding: 5px; padding-left: 10px; spacing: 4px;
+                    Rectangle {
+                        width: 320px; border-radius: 15px; border-width: 1px; border-color: root.found-none ? Theme.warn : fi.has-focus ? Theme.accent : Theme.faint; background: Theme.bg; clip: true;
+                        Icon { x: 13px; width: 16px; font-size: 12px; text: "\u{e721}"; color: Theme.dim; }
+                        if fi.text == "" : T { x: 36px; width: parent.width - 46px; text: "Szukaj na stronie"; color: Theme.dim; opacity: 0.7; }
+                        fi := TextInput {
+                            x: 36px; width: parent.width - 46px; enabled: root.finding;
+                            color: Theme.fg; font-family: Theme.font; font-size: 14px; single-line: true; vertical-alignment: center;
+                            selection-background-color: Theme.accent; selection-foreground-color: Theme.bg;
+                            accessible-label: "Szukaj na stronie";
+                            edited => { root.find(self.text); }
+                            key-pressed(e) => {
+                                if e.text == Key.Escape { root.act("find-close", 0); return accept; }
+                                if e.text == Key.Return { root.act("find-step", e.modifiers.shift ? -1 : 1); return accept; }
+                                reject
+                            }
+                        }
+                    }
+                    T { width: 110px; text: root.found; font-size: 12px; horizontal-alignment: center; color: root.found-none ? Theme.warn : Theme.dim; }
+                    IconBtn { icon: "\u{e70e}"; label: "Poprzednie trafienie"; clicked => { root.act("find-step", -1); } }
+                    IconBtn { icon: "\u{e70d}"; label: "Następne trafienie"; clicked => { root.act("find-step", 1); } }
+                    IconBtn { icon: "\u{e711}"; size: 11px; label: "Zamknij szukanie"; clicked => { root.act("find-close", 0); } }
+                }
+            }
+            if root.finding : Rectangle { height: 1px; background: Theme.faint; }
             HorizontalLayout {
                 vertical-stretch: 1;
                 web := Rectangle {

@@ -218,10 +218,10 @@ fn physical(scan: u8) -> u8 {
 fn is_browser_shortcut(k: u16, m: u32) -> bool {
     let (ctrl, shift, alt) = (m & CTRL != 0, m & SHIFT != 0, m & ALT != 0);
     let (tab, letter) = (k == VK_TAB.0, |l: &str| u8::try_from(k).is_ok_and(|k| l.as_bytes().contains(&k)));
-    if k == VK_F5.0 || k == VK_F11.0 { return !alt; }
+    if k == VK_F3.0 || k == VK_F5.0 || k == VK_F11.0 { return !alt; }
     if alt && !ctrl { return k == VK_LEFT.0 || k == VK_RIGHT.0 || letter("D"); }
     if !ctrl || alt { return false; }
-    tab || letter(if shift { "NTRBO" } else { "TWLDHJRN123456789" })
+    tab || letter(if shift { "NTRBOG" } else { "TWLDHJRNFGM123456789" })
 }
 fn send_key(w: HWND, msg: u32, vk: u16, lp: isize) {
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -353,7 +353,7 @@ mod tests {
     }
     #[test]
     fn browser_shortcuts() {
-        for (k, m) in [(b'T', CTRL), (b'9', CTRL), (9, CTRL | SHIFT), (b'O', CTRL | SHIFT), (0x74, 0), (0x25, ALT), (b'D', ALT)] { assert!(is_browser_shortcut(k as u16, m), "{k}"); }
+        for (k, m) in [(b'T', CTRL), (b'9', CTRL), (9, CTRL | SHIFT), (b'O', CTRL | SHIFT), (0x74, 0), (0x25, ALT), (b'D', ALT), (b'F', CTRL), (0x72, SHIFT)] { assert!(is_browser_shortcut(k as u16, m), "{k}"); }
         for (k, m) in [(b'C', CTRL), (b'T', 0), (b'T', CTRL | ALT), (b'0', CTRL), (0x74, ALT), (b'W', CTRL | SHIFT)] { assert!(!is_browser_shortcut(k as u16, m), "{k}"); }
     }
 }

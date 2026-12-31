@@ -112,6 +112,9 @@ pub fn open(id: i32, url: &str) {
 /// Polecenie dla jednej karty, np. „reload” albo „destroy”.
 pub fn tell(view: u64, c: &str) { send(json!({"c": c, "v": view})); }
 pub fn navigate(view: u64, url: &str) { send(json!({"c": "load", "v": view, "url": url})); }
+pub fn find(view: u64, q: &str) { send(json!({"c": "find", "v": view, "q": q})); }
+pub fn find_step(view: u64, n: i32) { send(json!({"c": "find-step", "v": view, "n": n})); }
+pub fn mute(view: u64, on: bool) { send(json!({"c": "mute", "v": view, "on": on})); }
 pub fn step(view: u64, n: i32) { send(json!({"c": "go", "v": view, "n": n})); }
 pub fn run(view: u64, js: &str) { send(json!({"c": "js", "v": view, "js": js})); }
 pub fn dark(view: u64, on: bool) { send(json!({"c": "dark", "v": view, "on": on})); }
@@ -164,6 +167,8 @@ fn on(e: Event) {
             let ok = with(|a| a.tab(e.tab).map(|t| t.view = e.v).is_some());
             // Kartę mogło się już zamknąć, zanim silnik ją utworzył.
             if !ok { tell(e.v, "destroy"); return; }
+            // Uśpiona albo wznowiona karta zostaje cicha.
+            if with(|a| a.tab(e.tab).is_some_and(|t| t.muted)) { mute(e.v, true); }
             app::show_active();
             app::focus_page();
         }
@@ -173,7 +178,7 @@ fn on(e: Event) {
         "pids" => P.with_borrow_mut(|p| if let Some(p) = &mut p.0 { p.pids = e.p; }),
         "note" => note(&e.text),
         "key" => {
-            let k = match e.vk { 9 => "tab".into(), 0x74 => "f5".into(), 0x7a => "f11".into(), 0x25 => "left".into(), 0x27 => "right".into(), v => char::from_u32(v).map(|c| c.to_ascii_lowercase().to_string()).unwrap_or_default() };
+            let k = match e.vk { 9 => "tab".into(), 0x74 => "f5".into(), 0x7a => "f11".into(), 0x25 => "left".into(), 0x27 => "right".into(), 0x72 => "f3".into(), v => char::from_u32(v).map(|c| c.to_ascii_lowercase().to_string()).unwrap_or_default() };
             if let Some((a, n)) = app::shortcut(&k, e.ctrl, e.shift, e.alt) { act(a, n); }
         }
         _ => if let Some(id) = id { page(id, e); }
@@ -188,13 +193,14 @@ fn page(id: i32, e: Event) {
         "url" => with(|a| if let Some(t) = a.tab(id) && real(&e.url) { t.url = e.url; a.dirty = true; }),
         "title" => with(|a| { if let Some(t) = a.tab(id) { t.title = e.title; } if a.tab(id).is_some_and(|t| !t.loading) { a.visit(id); } }),
         "start" => with(|a| if let Some(t) = a.tab(id) { t.loading = true; }),
-        "done" => with(|a| { if let Some(t) = a.tab(id) { t.loading = false; } a.visit(id); }),
+        "done" => { with(|a| { if let Some(t) = a.tab(id) { t.loading = false; } a.visit(id); }); app::find_again(id); }
         "icon" => { let i = icon(&e); with(|a| if let Some(t) = a.tab(id) { t.icon = i; }); if e.w <= 64 { app::keep_icon(id, e.w, e.h, &e.px); } }
         "blocked" => with(|a| if let Some(t) = a.tab(id) {
             let more = e.n.saturating_sub(t.blocked);
             t.blocked = e.n;
             if more > 0 { a.set.blocked_total += more as u64; a.dirty = true; }
         }),
+        "found" => app::found(e.v, e.n, e.all),
         "hover" => app::status(&e.url),
         "crash" => app::failed(Some(id)),
         "http" => app::allow_http(id, &e.url),

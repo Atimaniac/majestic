@@ -72,6 +72,7 @@ export component Panel inherits Rectangle {
                 Pick { options: ["Złoto", "Ametyst", "Lód", "Platyna"]; index: root.prefs.tint; picked(i) => { root.set-pref("tint", i); } }
                 Head { text: "Wyszukiwarka"; }
                 Pick { options: ["Google", "Brave", "DuckDuckGo", "Bing"]; index: root.prefs.search; picked(i) => { root.set-pref("search", i); } }
+                Note { height: 50px; text: "Skróty w pasku adresu szukają od razu na wybranej stronie, na przykład „!yt kot” na YouTube. Wpisz sam wykrzyknik, żeby zobaczyć wszystkie."; }
                 Head { text: "Osłona"; }
                 Check { text: "Blokuj reklamy i śledzenie"; note: "Silnik i listy używane przez Brave"; on: root.prefs.ads; toggled => { root.set-pref("ads", self.on ? 0 : 1); } }
                 Check { text: "Ukrywaj okna o ciasteczkach"; note: "Zmiana przeładuje listy"; on: root.prefs.cookies; toggled => { root.set-pref("cookies", self.on ? 0 : 1); } }

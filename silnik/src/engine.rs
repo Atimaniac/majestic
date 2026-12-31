@@ -3,7 +3,7 @@ use crate::{dialogs, emit, hub, types::*, window};
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libipc_rust::{Arrival, Attachment, Connection, Decode, DecodeError, Decoder, DispatchError, DispatchStatus, Dispatcher, Encode, EncodeError, Encoder, Endpoint, EndpointMessage, SyncMessage, transport::OutgoingPayload, transport_windows::{DescriptorKind, OwnedDescriptor}, wire::{ByteString, EncodedMessage, File, Utf8String, Utf16String, decode_message_header}};
 use serde_json::{Value, json};
-use std::{collections::HashMap, os::windows::io::IntoRawHandle, path::Path, sync::Arc};
+use std::{collections::{HashMap, HashSet}, os::windows::io::IntoRawHandle, path::Path, sync::Arc};
 
 include!(concat!(env!("OUT_DIR"), "/protocol.rs"));
 const HOST: u64 = 1;
@@ -118,6 +118,7 @@ pub struct Engine {
     next_input: u64,
     change: u64,
     stores: HashMap<u64, Stores>,
+    muted: HashSet<u64>,
 }
 impl Engine {
     pub fn connect(dir: &Path, mut args: Vec<String>, key: Option<&[u8; 32]>) -> Result<Self, String> {
@@ -127,7 +128,7 @@ impl Engine {
         let (light, dark_theme) = (theme("Default.ini")?, theme("Dark.ini")?);
         let t = hub::spawn(dir, &args, key).map_err(|e| format!("Silnik nie wstał: {e}"))?;
         let (hub, inbox) = Connection::new(t, |a| crate::call(Call::Arrived(a)));
-        let e = Self { hub, inbox: Some(inbox), light, dark_theme, size: Size { w: 1200, h: 800 }, ratio: 1.0, dark: false, shown: 0, next_input: 1, change: 1, stores: HashMap::new() };
+        let e = Self { hub, inbox: Some(inbox), light, dark_theme, size: Size { w: 1200, h: 800 }, ratio: 1.0, dark: false, shown: 0, next_input: 1, change: 1, stores: HashMap::new(), muted: HashSet::new() };
         e.ask::<Any, { server::INITIALIZE }>(Box::new(|_| Ok(()))).ok_or("Hub nie przyjął połączenia")?;
         post!(e, UI_DID_START);
         post!(e, PAGE_HOST_CREATE, HOST);
@@ -219,6 +220,14 @@ impl Engine {
             "stop" => post!(self, VIEW_STOP_LOADING, v),
             "go" => post!(self, VIEW_TRAVERSE_THE_HISTORY_BY_DELTA, v, int("n")),
             "zoom" => match int("n") { 0 => post!(self, VIEW_RESET_ZOOM, v), 1.. => post!(self, VIEW_ZOOM_IN, v), _ => post!(self, VIEW_ZOOM_OUT, v) },
+            // Bez rozróżniania wielkości liter. Pusty tekst kończy szukanie i zdejmuje podświetlenie.
+            "find" => match o["q"].as_str().unwrap_or("") { "" => post!(self, VIEW_FIND_IN_PAGE_END, v), q => post!(self, VIEW_FIND_IN_PAGE, v, Utf16String::from(q), 0i32) },
+            "find-step" => if int("n") < 0 { post!(self, VIEW_FIND_IN_PAGE_PREVIOUS_MATCH, v) } else { post!(self, VIEW_FIND_IN_PAGE_NEXT_MATCH, v) },
+            // Hub umie tylko przełączać, więc pamiętamy, które strony są ciche.
+            "mute" => if on("on") != self.muted.contains(&v) {
+                if on("on") { self.muted.insert(v); } else { self.muted.remove(&v); }
+                post!(self, VIEW_TOGGLE_PAGE_MUTE_STATE, v);
+            },
             "unfull" => post!(self, VIEW_EXIT_FULLSCREEN, v),
             // Obsługę „majestic-js” dodaje do Huba ladybird.patch.
             "js" => post!(self, VIEW_DEBUG_REQUEST, v, *"majestic-js", *o["js"].as_str().unwrap_or("")),
@@ -228,6 +237,7 @@ impl Engine {
                 if self.shown == v { self.shown = 0; post!(self, PAGE_HOST_SHOW_VIEW, HOST, None::<u64>); }
                 post!(self, DESTROY_VIEW, v);
                 self.stores.remove(&v);
+                self.muted.remove(&v);
             }
             "pids" => {
                 let mut l: Vec<i32> = self.ask::<Vec<Process>, { server::PROCESS_SNAPSHOTS }>(Box::new(|_| Ok(()))).unwrap_or_default().iter().map(|p| p.pid).collect();
@@ -267,6 +277,7 @@ impl Engine {
                 });
             }
             VIEW_CONTENT_BLOCKING_CHANGE => { let (v, b): (u64, Blocking) = (d.decode()?, d.decode()?); emit(json!({"e": "blocked", "v": v, "n": b.resources.len()})); }
+            VIEW_FIND_IN_PAGE => { let (v, i, all): (u64, u64, Option<u64>) = (d.decode()?, d.decode()?, d.decode()?); emit(json!({"e": "found", "v": v, "n": i, "all": all.map_or(-1, |n| n as i64)})); }
             VIEW_WEB_CONTENT_CRASHED => simple("crash", d.decode()?),
             VIEW_DID_PRESENT_FRAME_IN_REMOTE_LAYER => simple("frame", d.decode()?),
             VIEW_CLOSE => simple("close", d.decode()?),
@@ -446,7 +457,7 @@ impl Engine {
             Forward => post!(self, VIEW_TRAVERSE_THE_HISTORY_BY_DELTA, v, 1i32),
             Reload => post!(self, VIEW_RELOAD, v, false),
             OpenLink => if let Some(u) = link { post!(self, VIEW_OPEN_URL_IN_NEW_TAB, v, u, 1i32); },
-            CopyLink => window::set_clipboard(m.link.as_deref().unwrap_or("")),
+            CopyLink => window::set_clipboard(&without_trackers(m.link.as_deref().unwrap_or(""))),
             OpenImage => if let Some(u) = image { post!(self, VIEW_OPEN_URL_IN_NEW_TAB, v, u, 0i32); },
             SaveImage => if let Some(u) = image { post!(self, VIEW_DOWNLOAD_URL, v, u, false, None::<String>); },
             Undo => post!(self, VIEW_UNDO, v),
@@ -456,6 +467,14 @@ impl Engine {
             All => post!(self, VIEW_SELECT_ALL, v),
         }
     }
+}
+/// Adres bez parametrów, które służą tylko do śledzenia. Resztę zostawia co do znaku.
+fn without_trackers(u: &str) -> String {
+    const NAMES: [&str; 19] = ["fbclid", "gclid", "gclsrc", "dclid", "wbraid", "gbraid", "msclkid", "yclid", "ysclid", "twclid", "ttclid", "igshid", "igsh", "mc_cid", "mc_eid", "mkt_tok", "_hsenc", "_hsmi", "srsltid"];
+    let (page, part) = u.split_at(u.find('#').unwrap_or(u.len()));
+    let Some((base, query)) = page.split_once('?').filter(|_| u.starts_with("http")) else { return u.into() };
+    let kept: Vec<&str> = query.split('&').filter(|p| { let n = p.split('=').next().unwrap_or(""); !n.starts_with("utm_") && !NAMES.contains(&n) }).collect();
+    format!("{base}{}{}{part}", if kept.is_empty() { "" } else { "?" }, kept.join("&"))
 }
 fn parse(s: &str) -> Option<Url> { url::Url::parse(s).ok().map(|u| Url(u.into())) }
 
@@ -477,6 +496,12 @@ fn ui_info() -> Result<String, EncodeError> {
     Ok(e.finish().0.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+#[cfg(test)]
+#[test]
+fn copied_links_lose_trackers() {
+    for (i, o) in [("https://a.pl/x?utm_source=n&id=5&fbclid=z#utm_a", "https://a.pl/x?id=5#utm_a"), ("https://a.pl/?gclid=1", "https://a.pl/"), ("https://a.pl/?a=%20&b&c=", "https://a.pl/?a=%20&b&c="),
+        ("https://a.pl/#?utm_source=1", "https://a.pl/#?utm_source=1"), ("mailto:a@b.pl?utm_source=1", "mailto:a@b.pl?utm_source=1"), ("", "")] { assert_eq!(without_trackers(i), o); }
+}
 /// Prośba o zgodę na stronę bez HTTPS: „majestic-http <karta> <adres>”. Dodaje ją do Huba ladybird.patch.
 fn plain_page(t: &str) -> Option<(u64, String)> {
     let (v, u) = t.strip_prefix("majestic-http ")?.split_once(' ')?;

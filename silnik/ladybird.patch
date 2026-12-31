@@ -473,10 +473,18 @@ index 76ec626a..e5e95e22 100644
      virtual void look_up_known_hsts_host(int client_id, u64 lookup_id, String host) override;
      virtual void look_up_authentication_entry(int client_id, u64 lookup_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) override;
 diff --git a/Libraries/LibWebView/Application.cpp b/Libraries/LibWebView/Application.cpp
-index 93ec875d..4211570c 100644
+index 93ec875d..cb10869d 100644
 --- a/Libraries/LibWebView/Application.cpp
 +++ b/Libraries/LibWebView/Application.cpp
-@@ -61,6 +61,7 @@
+@@ -20,6 +20,7 @@
+ #include <LibCore/Directory.h>
+ #include <LibCore/Environment.h>
+ #include <LibCore/File.h>
++#include <LibCrypto/Hash/Hash.h>
+ #include <LibCore/ImmutableBytes.h>
+ #include <LibCore/StandardPaths.h>
+ #include <LibCore/StatsLog.h>
+@@ -61,6 +62,7 @@
  #include <LibWebView/CompositorClient.h>
  #include <LibWebView/CompositorPresentationClient.h>
  #include <LibWebView/CookieJar.h>
@@ -484,7 +492,83 @@ index 93ec875d..4211570c 100644
  #include <LibWebView/CrashReport.h>
  #include <LibWebView/CrashReportOutbox.h>
  #include <LibWebView/CrashReportStore.h>
-@@ -3070,6 +3071,7 @@ ErrorOr<void> Application::launch_services()
+@@ -1714,6 +1716,43 @@ static ErrorOr<IPC::File> create_read_only_file(ReadonlyBytes bytes)
+ #endif
+ }
+ 
++// Majestic: skompilowane listy z poprzedniego startu. Plik zaczyna się od skrótu list i wersji, z których powstał,
++// i od skrótu wyniku, więc zmienione listy, inna wersja albo uszkodzony plik oznaczają zwykłą kompilację.
++static constexpr size_t compiled_rules_header_size = 64;
++
++static ByteBuffer compiled_rules_header(ReadonlyBytes rules, ReadonlyBytes compiled_rules)
++{
++    auto rules_digest = Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, rules);
++    auto source = MUST(ByteBuffer::copy(rules_digest.bytes()));
++    source.append(BROWSER_VERSION ""sv.bytes());
++    auto header = MUST(ByteBuffer::copy(Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, source).bytes()));
++    header.append(Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, compiled_rules).bytes());
++    VERIFY(header.size() == compiled_rules_header_size);
++    return header;
++}
++
++static ErrorOr<ByteBuffer> read_compiled_rules(ByteString const& path, ReadonlyBytes rules)
++{
++    auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
++    auto contents = TRY(file->read_until_eof());
++    if (contents.size() <= compiled_rules_header_size)
++        return Error::from_string_literal("Too short");
++    auto compiled_rules = contents.bytes().slice(compiled_rules_header_size);
++    auto header = compiled_rules_header(rules, compiled_rules);
++    if (header.bytes() != contents.bytes().trim(compiled_rules_header_size))
++        return Error::from_string_literal("Made from other lists");
++    return ByteBuffer::copy(compiled_rules);
++}
++
++static ErrorOr<void> write_compiled_rules(ByteString const& path, ReadonlyBytes rules, ReadonlyBytes compiled_rules)
++{
++    TRY(Core::Directory::create(LexicalPath::dirname(path), Core::Directory::CreateDirectories::Yes));
++    // Przerwany zapis zdradzi skrót wyniku.
++    auto file = TRY(Core::File::open(path, Core::File::OpenMode::Write | Core::File::OpenMode::Truncate));
++    TRY(file->write_until_depleted(compiled_rules_header(rules, compiled_rules)));
++    return file->write_until_depleted(compiled_rules);
++}
++
+ ErrorOr<bool> Application::load_content_blocker_lists()
+ {
+     auto custom_filters = m_settings->custom_content_blocker_filters();
+@@ -1761,9 +1800,28 @@ ErrorOr<bool> Application::load_content_blocker_lists()
+ 
+     // Compiling the rules is the expensive step. Do it once here, so that every process that uses the rules can map the
+     // result and read it in place.
+-    auto compiled_rules = TRY(Web::ContentBlocker::compile_rules(blocker_list_buffer.bytes()));
+-    auto compiled_rules_file = TRY(create_read_only_file(compiled_rules));
+-    TRY(install_content_blocker_rules_in_ui_process(&compiled_rules_file, compiled_rules.size()));
++    auto install = [&](ByteBuffer const& compiled_rules) -> ErrorOr<IPC::File> {
++        auto file = TRY(create_read_only_file(compiled_rules));
++        TRY(install_content_blocker_rules_in_ui_process(&file, compiled_rules.size()));
++        return file;
++    };
++    auto cache_path = LexicalPath::join(profile().paths().cache, "ContentBlocking"sv, "Compiled.bin"sv).string();
++    ByteBuffer compiled_rules;
++    Optional<IPC::File> installed_rules;
++    if (auto cached = read_compiled_rules(cache_path, blocker_list_buffer.bytes()); !cached.is_error()) {
++        compiled_rules = cached.release_value();
++        if (auto file = install(compiled_rules); !file.is_error())
++            installed_rules = file.release_value();
++    }
++    if (!installed_rules.has_value()) {
++        compiled_rules = TRY(Web::ContentBlocker::compile_rules(blocker_list_buffer.bytes()));
++        installed_rules = TRY(install(compiled_rules));
++        if (!profile().is_temporary()) {
++            if (auto result = write_compiled_rules(cache_path, blocker_list_buffer.bytes(), compiled_rules); result.is_error())
++                warnln("Unable to save the compiled content blocker lists: {}", result.error());
++        }
++    }
++    auto compiled_rules_file = installed_rules.release_value();
+ 
+     m_content_blocker_list_buffer = move(blocker_list_buffer);
+     m_compiled_content_blocker_rules = move(compiled_rules_file);
+@@ -3070,6 +3128,7 @@ ErrorOr<void> Application::launch_services()
              else if (m_settings->restore_previous_session())
                  previous_session_cookies = CookieJar::PreviousSessionCookies::Restore;
              m_default_session->cookie_jar = TRY(CookieJar::create(database, previous_session_cookies));
@@ -492,7 +576,7 @@ index 93ec875d..4211570c 100644
          } else {
              m_default_session->cookie_jar = CookieJar::create();
          }
-@@ -3110,6 +3112,9 @@ ErrorOr<void> Application::launch_services()
+@@ -3110,6 +3169,9 @@ ErrorOr<void> Application::launch_services()
          m_download_store = DownloadStore::create_disabled();
      }
  
@@ -502,7 +586,7 @@ index 93ec875d..4211570c 100644
      m_default_session->cookie_jar->set_on_cookie_change([](HTTP::Cookie::Cookie const& cookie, CookieChange change) {
          ExtensionCookies::cookie_did_change(cookie, change, IsPrivate::No);
      });
-@@ -3772,6 +3777,19 @@ void Application::configure_request_server_control_client(Requests::RequestContr
+@@ -3772,6 +3834,19 @@ void Application::configure_request_server_control_client(Requests::RequestContr
              session->hsts_store->store_policy(url.host()->get<String>(), *hsts_policy);
      };
  
@@ -522,7 +606,7 @@ index 93ec875d..4211570c 100644
      control_client.on_retrieve_http_cookie = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context) -> String {
          auto session = session_of_client(client_id);
          if (!session)
-@@ -4353,6 +4371,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
+@@ -4353,6 +4428,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
  
      if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {
          m_default_session->cookie_jar->expire_cookies_accessed_since(options.since);
@@ -530,7 +614,7 @@ index 93ec875d..4211570c 100644
          m_default_session->storage_jar->remove_items_accessed_since(options.since);
          m_default_session->hsts_store->remove_policies_observed_since(options.since);
          m_default_session->authentication_store.remove_entries_created_since(options.since);
-@@ -4363,6 +4382,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
+@@ -4363,6 +4439,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
  
          if (auto private_session = m_private_session.strong_ref()) {
              private_session->cookie_jar->expire_cookies_accessed_since(options.since);
