@@ -45,10 +45,20 @@ pub struct Settings {
     pub bar: bool,
     pub shield_off: Vec<String>,
     pub blocked_total: u64,
+    /// Tylko HTTPS, a w `http_ok` strony, które użytkownik mimo to pozwolił otworzyć.
+    pub https: bool,
+    pub http_ok: Vec<String>,
+    /// Sygnał Global Privacy Control: nie sprzedawaj i nie udostępniaj moich danych.
+    pub gpc: bool,
+    pub dns: i32,
+    /// Czyszczenie danych stron po zamknięciu, poza stronami z `keep`.
+    pub forget: bool,
+    pub keep: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { tint: 0, search: 0, ads: true, cookies: true, gpu: true, sleep: 1, restore: true, dark: true, bar: true, shield_off: vec![], blocked_total: 0 }
+        Self { tint: 0, search: 0, ads: true, cookies: true, gpu: true, sleep: 1, restore: true, dark: true, bar: true, shield_off: vec![], blocked_total: 0,
+            https: true, http_ok: vec![], gpc: true, dns: 0, forget: false, keep: vec![] }
     }
 }
 impl Settings {

@@ -18,6 +18,8 @@ pub struct App {
     pub set: Settings, marks: Vec<Bookmark>, history: Vec<Visit>, pub dirty: bool, visited: bool, pub gpu_on: bool,
     vault: Vault, account: sync::Account, busy: bool, csv: Option<PathBuf>, find_pass: String, find_hist: String, find_mark: String, bar_shown: usize, bar_width: i32, icons: std::collections::HashMap<String, Option<slint::Image>>, icon_sums: std::collections::HashMap<String, u64>,
     downloads: Vec<Download>, sig: u32, synced: u32, rect: RECT, queued: bool,
+    /// Zgody na nieszyfrowane strony z kart prywatnych. Znikają razem z programem.
+    pub http_once: Vec<String>,
 }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 /// Krótki dostęp do stanu. Wewnątrz nie wolno wołać silnika stron, bo może od razu odpowiedzieć zdarzeniem.
@@ -70,6 +72,8 @@ impl App {
         m.chain(h).filter(|(t, u)| (t.to_lowercase().contains(&q) || u.to_lowercase().contains(&q)) && seen.insert(u.to_string())).take(5).map(|(t, u)| item(0, t, u, "")).collect()
     }
 }
+/// Dokładny host, razem z „www.”.
+fn full_host(u: &str) -> Option<String> { url::Url::parse(u).ok()?.host_str().map(String::from) }
 pub fn host(u: &str) -> Option<String> { url::Url::parse(u).ok()?.host_str().map(|h| h.trim_start_matches("www.").to_string()) }
 fn item(id: i32, a: &str, b: &str, c: &str) -> Item { Item { id, a: a.into(), b: b.into(), c: c.into(), ..Default::default() } }
 fn list(v: Vec<Item>) -> ModelRc<Item> { ModelRc::new(VecModel::from(v)) }
@@ -140,12 +144,17 @@ fn activate(id: i32) {
     if let Some(m) = ui() { m.set_hints(list(vec![])); m.invoke_blur(); }
     if let Some(u) = load { web::open(id, &u); }
 }
+/// Adres dla silnika. Sama wpisana domena idzie jako http://, bo w trybie tylko HTTPS silnik i tak łączy się szyfrowanym
+/// połączeniem, a gdy strona go nie ma, pyta. Przy https:// skończyłoby się na błędzie.
+fn asked(typed: &str, url: &str, https_only: bool) -> String {
+    match url.strip_prefix("https://") { Some(r) if https_only && r == typed.trim() => format!("http://{r}"), _ => url.into() }
+}
 fn go(s: &str) {
-    let Some((u, id, view, opening)) = with(|a| { let u = address(s, a.set.search)?; let c = a.cur()?; Some((u, c.id, c.view, c.opening)) }) else { return };
+    let Some((u, id, view, opening, ask)) = with(|a| { let u = address(s, a.set.search)?; let k = asked(s, &u, a.set.https); let c = a.cur()?; Some((u, c.id, c.view, c.opening, k)) }) else { return };
     with(|a| if let Some(t) = a.tab(id) { t.url = u.clone(); t.loading = true; t.opening = true; });
     if let Some(m) = ui() { m.set_hints(list(vec![])); m.invoke_blur(); }
     show_active();
-    if view != 0 { web::navigate(view, &u); focus_page(); } else if !opening { web::open(id, &u); }
+    if view != 0 { web::navigate(view, &ask); focus_page(); } else if !opening { web::open(id, &ask); }
 }
 fn close(id: i32) {
     let (view, next, last) = with(|a| {
@@ -188,6 +197,21 @@ pub fn fullscreen(on: bool) {
     u.set_fullscreen(on);
     u.window().set_fullscreen(on);
     Timer::single_shot(Duration::from_millis(60), layout);
+}
+/// Użytkownik zgodził się otworzyć stronę, która nie ma HTTPS.
+pub fn allow_http(id: i32, url: &str) {
+    let Some(h) = full_host(url) else { return };
+    let view = with(|a| {
+        let t = a.tab(id)?;
+        let (v, private) = (t.view, t.private);
+        let l = if private { &mut a.http_once } else { a.dirty = true; &mut a.set.http_ok };
+        if !l.contains(&h) { l.push(h); }
+        Some(v)
+    });
+    let Some(v) = view else { return };
+    web::rules();
+    web::navigate(v, url);
+    show_prefs();
 }
 /// Strona albo cały silnik (None) przestał działać.
 pub fn failed(id: Option<i32>) {
@@ -389,7 +413,8 @@ fn show_prefs() {
     let Some(u) = ui() else { return };
     with(|a| {
         let s = &a.set;
-        u.set_prefs(Prefs { tint: s.tint, search: s.search, ads: s.ads, cookies: s.cookies, gpu: s.gpu, sleep: s.sleep, restore: s.restore, dark: s.dark, bar: s.bar });
+        u.set_prefs(Prefs { tint: s.tint, search: s.search, ads: s.ads, cookies: s.cookies, gpu: s.gpu, sleep: s.sleep, restore: s.restore, dark: s.dark, bar: s.bar,
+            https: s.https, gpc: s.gpc, dns: s.dns, forget: s.forget, kept: s.keep.join(", ").into(), plain: (s.http_ok.len() + a.http_once.len()) as i32 });
         u.global::<Theme>().set_tint(s.tint);
         u.set_gpu(if a.gpu_on { "wł." } else { "wył." }.into());
         let c = &a.account;
@@ -408,12 +433,14 @@ fn pref(k: &str, v: i32) {
     with(|a| { match k {
         "tint" => a.set.tint = v, "search" => a.set.search = v, "ads" => a.set.ads = on, "cookies" => a.set.cookies = on, "gpu" => a.set.gpu = on,
         "sleep" => a.set.sleep = v, "restore" => a.set.restore = on, "dark" => a.set.dark = on, "bar" => a.set.bar = on,
+        "https" => a.set.https = on, "gpc" => a.set.gpc = on, "dns" => a.set.dns = v, "forget" => a.set.forget = on,
         "acc-pass" => { a.account.with_passwords = on; a.save_account(); } "acc-hist" => { a.account.with_history = on; a.save_account(); }
         _ => {}
     } a.sig += 1; a.dirty = true; });
     match k {
         "cookies" => start_ads(true),
         "bar" => show_marks(),
+        "https" | "gpc" | "dns" => web::rules(),
         "dark" => for v in with(|a| a.tabs.iter().map(|t| t.view).chain([0]).collect::<Vec<_>>()) { web::dark(v, on); },
         "ads" => { if on && web::without_lists() { web::restart(); } else { web::shield(); } }
         _ => {}
@@ -515,6 +542,23 @@ pub fn act(name: &str, n: i32) {
             refresh();
         }
         "lists" => { note("Pobieram listy..."); start_ads(true); }
+        "forget" => {
+            // Bez silnika nie ma kto czyścić, więc najpierw wstaje.
+            web::warm();
+            if web::running() { web::forget(); note("Ciasteczka i dane stron usunięte. Otwarte strony wylogują się po odświeżeniu."); }
+        }
+        "keep" => {
+            let r = with(|a| {
+                let h = a.cur().and_then(|t| host(&t.url))?;
+                let on = match a.set.keep.iter().position(|x| *x == h) { Some(i) => { a.set.keep.remove(i); false } None => { a.set.keep.push(h.clone()); true } };
+                a.sig += 1;
+                a.dirty = true;
+                Some((h, on))
+            });
+            note(&match r { Some((h, true)) => format!("Dane strony {h} zostaną po czyszczeniu."), Some((h, false)) => format!("Dane strony {h} będą czyszczone."), None => "Najpierw otwórz stronę, którą chcesz zachować.".into() });
+            show_prefs();
+        }
+        "http-forget" => { with(|a| { a.set.http_ok.clear(); a.http_once.clear(); a.dirty = true; }); web::rules(); show_prefs(); note("Zgody na nieszyfrowane strony cofnięte."); }
         "fill" => if view != 0 {
             // Kolejne kliknięcia wybierają następny zapisany login dla tej strony.
             let l = with(|a| { let o = a.cur().and_then(|t| vault::origin(&t.url))?; let v = a.vault.for_origin(&o); if v.is_empty() { return None; } let l = v[a.sig as usize % v.len()].clone(); a.sig += 1; Some(l) });
@@ -591,7 +635,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     u.set_tabs(model.clone().into());
     APP.with(|a| *a.borrow_mut() = Some(App { ui: u.as_weak(), tabs: vec![], active: 0, next: 0, closed: vec![], model, gpu_on: set.gpu, set,
         marks: store::load("zakladki.json").unwrap_or_else(default_bookmarks), history: store::load("historia.json").unwrap_or_default(), dirty: false, visited: false, vault: Vault::load(), account: sync::Account::load(),
-        busy: false, csv: None, find_pass: String::new(), find_hist: String::new(), find_mark: String::new(), bar_shown: 0, bar_width: 0, icons: Default::default(), icon_sums: Default::default(), downloads: vec![], sig: 0, synced: 0, rect: RECT::default(), queued: false }));
+        busy: false, csv: None, find_pass: String::new(), find_hist: String::new(), find_mark: String::new(), bar_shown: 0, bar_width: 0, icons: Default::default(), icon_sums: Default::default(), downloads: vec![], sig: 0, http_once: vec![], synced: 0, rect: RECT::default(), queued: false }));
     u.set_version(format!("Majestic {} (prototyp). Silnik stron: Ladybird 2026.52.1. Interfejs: Slint. Osłona: adblock-rust i listy Brave, EasyList oraz uBlock Origin.", env!("CARGO_PKG_VERSION")).into());
     u.on_act(|a, n| act(&a, n));
     u.on_go(|s| go(&s));
@@ -670,6 +714,7 @@ fn start() {
     }
     wake::watch();
     if with(|a| a.set.ads) { start_ads(false); }
+    crate::crl::start();
     // Silnik wstaje w tle chwilę po oknie, więc pierwsza strona na niego nie czeka.
     Timer::single_shot(Duration::from_millis(400), web::warm);
 }
@@ -684,6 +729,13 @@ mod tests {
             ("javascript:alert(1)", "https://www.google.com/search?q=javascript%3Aalert%281%29"), ("a.b", "https://www.google.com/search?q=a.b")] { assert_eq!(address(i, 0).unwrap(), o, "{i}"); }
         assert_eq!(address("  ", 0), None);
         assert!(address("kot", 1).unwrap().starts_with("https://search.brave.com/search?q=kot"));
+    }
+    #[test]
+    fn typed_domain_asks_before_plain_http() {
+        assert_eq!(asked(" a.pl/x ", "https://a.pl/x", true), "http://a.pl/x");
+        assert_eq!(asked("a.pl", "https://a.pl", false), "https://a.pl");
+        for u in ["https://a.pl", "http://a.pl"] { assert_eq!(asked(u, u, true), u); }
+        assert_eq!(asked("kot", "https://www.google.com/search?q=kot", true), "https://www.google.com/search?q=kot");
     }
     #[test]
     fn shortcuts() {

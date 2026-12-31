@@ -1,3 +1,15 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5da53620..ce61edd5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3353,6 +3353,7 @@ dependencies = [
+  "libwebsocket_rust",
+  "rustc-demangle",
+  "serde_json",
++ "sha2 0.10.9",
+  "socket2 0.6.5",
+  "tokio",
+  "windows-sys 0.61.2",
 diff --git a/Libraries/LibCore/Process.h b/Libraries/LibCore/Process.h
 index 6376b286..317dd720 100644
 --- a/Libraries/LibCore/Process.h
@@ -112,6 +124,42 @@ index 8b797341..ec3bb6ae 100644
 +#pragma const_seg(".CRT$XLM")
 +extern "C" PIMAGE_TLS_CALLBACK const majestic_thread_did_start = Core::thread_did_start;
 +#pragma const_seg()
+diff --git a/Libraries/LibDNS/Rust/src/resolver/mod.rs b/Libraries/LibDNS/Rust/src/resolver/mod.rs
+index d4cce3bf..d4715122 100644
+--- a/Libraries/LibDNS/Rust/src/resolver/mod.rs
++++ b/Libraries/LibDNS/Rust/src/resolver/mod.rs
+@@ -472,6 +472,10 @@ impl Resolver {
+     // ---- Lookups -----------------------------------------------------------------------------------------------
+ 
+     pub fn matches_system_resolver_domain(&self, name: &str) -> bool {
++        // Majestic: nazwę bez kropki, np. „nas”, zna tylko sieć domowa, więc nie ma po co wysyłać jej na zewnątrz.
++        if !name.trim_end_matches('.').contains('.') {
++            return true;
++        }
+         self.system_resolver_domains
+             .iter()
+             .any(|domain| is_within_domain(name, domain))
+diff --git a/Libraries/LibDNS/Rust/src/resolver/tests.rs b/Libraries/LibDNS/Rust/src/resolver/tests.rs
+index 357c5a48..8ac1cac1 100644
+--- a/Libraries/LibDNS/Rust/src/resolver/tests.rs
++++ b/Libraries/LibDNS/Rust/src/resolver/tests.rs
+@@ -831,6 +831,16 @@ fn local_names_go_to_the_system_resolver_even_with_a_server() {
+     assert_eq!(harness.system.len(), 2);
+ }
+ 
++#[test]
++fn single_label_names_go_to_the_system_resolver_even_with_a_server() {
++    let mut harness = Harness::udp();
++    harness.lookup("nas");
++    assert!(harness.connects.is_empty());
++    assert_eq!(harness.system.len(), 2);
++    harness.lookup("nas.example");
++    assert_eq!(harness.connects.len(), 1);
++}
++
+ #[test]
+ fn names_within_system_resolver_domains_go_to_the_system_resolver_even_with_a_server() {
+     let mut harness = Harness::udp();
 diff --git a/Libraries/LibDatabase/CMakeLists.txt b/Libraries/LibDatabase/CMakeLists.txt
 index b5a70cb9..1f301d06 100644
 --- a/Libraries/LibDatabase/CMakeLists.txt
@@ -490,6 +538,230 @@ index 93ec875d..4211570c 100644
              private_session->storage_jar->remove_items_accessed_since(options.since);
              private_session->hsts_store->remove_policies_observed_since(options.since);
              private_session->authentication_store.remove_entries_created_since(options.since);
+diff --git a/Libraries/LibWebView/BrowsingRules.cpp b/Libraries/LibWebView/BrowsingRules.cpp
+new file mode 100644
+index 00000000..f73a8e10
+--- /dev/null
++++ b/Libraries/LibWebView/BrowsingRules.cpp
+@@ -0,0 +1,186 @@
++/*
++ * Copyright (c) 2026-present, the Majestic developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#include <AK/HashMap.h>
++#include <AK/HashTable.h>
++#include <AK/JsonArray.h>
++#include <AK/Time.h>
++#include <LibCore/Timer.h>
++#include <LibURL/Parser.h>
++#include <LibWebCommon/StorageAPI/StorageKey.h>
++#include <LibWebView/Application.h>
++#include <LibWebView/BrowsingRules.h>
++#include <LibWebView/BrowsingSession.h>
++#include <LibWebView/CanonicalNavigation.h>
++#include <LibWebView/CanonicalTraversable.h>
++#include <LibWebView/CookieJar.h>
++#include <LibWebView/DeviceBoundSessions.h>
++#include <LibWebView/FileSystemStore.h>
++#include <LibWebView/IndexedDBRegistry.h>
++#include <LibWebView/IndexedDBStore.h>
++#include <LibWebView/NavigationLoader.h>
++#include <LibWebView/NavigationParamsCreation.h>
++#include <LibWebView/RequestServerManager.h>
++#include <LibWebView/ServiceWorkerRegistry.h>
++#include <LibWebView/ServiceWorkerStore.h>
++#include <LibWebView/StorageJar.h>
++#include <LibWebView/ViewImplementation.h>
++
++namespace WebView::BrowsingRules {
++
++static bool s_https_only = false;
++static HashTable<String> s_http_allowed;
++// Hosty przestawione na HTTPS i kiedy. Tylko dla nich nieudane połączenie kończy się pytaniem.
++static HashMap<String, MonotonicTime> s_upgraded;
++static constexpr auto UPGRADE_IS_RECENT = AK::Duration::from_seconds(180);
++
++// Serwer bez HTTPS potrafi milczeć zamiast odmówić, a połączenie poddaje się dopiero po 90 sekundach.
++static constexpr auto SILENCE_LIMIT = AK::Duration::from_seconds(8);
++
++static bool is_local_name(StringView host)
++{
++    if (!host.contains('.'))
++        return true;
++    for (auto suffix : { ".local"sv, ".lan"sv, ".home"sv, ".internal"sv, ".localdomain"sv, ".localhost"sv, ".test"sv, ".home.arpa"sv }) {
++        if (host.ends_with(suffix))
++            return true;
++    }
++    return false;
++}
++
++// Pyta w kartach, które wciąż czekają na pierwszą odpowiedź tego hosta. Ładowanie trwa dalej.
++static void ask_about_silent_host(String const& host)
++{
++    ViewImplementation::for_each_view([&](ViewImplementation& view) {
++        if (!view.has_traversable())
++            return IterationDecision::Continue;
++        auto const* id = view.traversable().ongoing_navigation().get_pointer<Utf16String>();
++        auto navigation = id ? view.traversable().navigation_with_id(*id) : nullptr;
++        auto loader = navigation ? navigation->loader() : nullptr;
++        if (!loader || !loader->navigation_params_creation())
++            return IterationDecision::Continue;
++        auto awaited = loader->navigation_params_creation()->url_being_fetched();
++        if (!awaited.has_value() || !awaited->host().has_value() || awaited->serialized_host() != host)
++            return IterationDecision::Continue;
++        auto url = *awaited;
++        url.set_scheme("https"sv);
++        navigation_failed(view, url);
++        return IterationDecision::Break;
++    });
++}
++
++bool requires_https(StringView host)
++{
++    if (!s_https_only || is_local_name(host) || s_http_allowed.contains(host))
++        return false;
++    auto now = MonotonicTime::now();
++    s_upgraded.remove_all_matching([&](auto const&, auto const& time) { return now - time > UPGRADE_IS_RECENT; });
++    auto name = MUST(String::from_utf8(host));
++    // Strona ma wiele zapytań do jednego hosta, a wystarczy jeden zegar.
++    if (s_upgraded.set(name, now) == HashSetResult::InsertedNewEntry) {
++        static HashMap<String, NonnullRefPtr<Core::Timer>> timers;
++        timers.remove_all_matching([](auto const&, auto const& timer) { return !timer->is_active(); });
++        auto timer = Core::Timer::create_single_shot(SILENCE_LIMIT, [name] { ask_about_silent_host(name); });
++        timer->start();
++        timers.set(name, move(timer));
++    }
++    return true;
++}
++
++void navigation_failed(ViewImplementation const& view, URL::URL const& url)
++{
++    if (url.scheme() != "https"sv || !url.host().has_value() || !s_upgraded.remove(url.serialized_host()))
++        return;
++    // Unieważniony certyfikat to możliwy atak, więc połączenie bez szyfrowania byłoby najgorszym wyjściem.
++    if (auto rejection = Application::request_server_manager().rejected_certificate(view.session(), url); rejection.has_value() && rejection->certificate.error_details.contains("revoked"sv))
++        return;
++    auto http_url = url;
++    http_url.set_scheme("http"sv);
++    Application::the().display_error_dialog(MUST(String::formatted("majestic-http {} {}", view.view_id(), http_url.serialize())));
++}
++
++// Domena rejestrowana strony albo cały host, gdy jej nie ma. Pusta dla adresu bez hosta.
++static String site_of(StringView address)
++{
++    auto url = URL::Parser::basic_parse(address);
++    if (!url.has_value() || !url->host().has_value())
++        return {};
++    if (auto domain = url->host()->registrable_domain(); domain.has_value())
++        return domain.release_value();
++    return MUST(String::from_utf8(url->serialized_host()));
++}
++
++static void clear_site_data_except(HashTable<String> const& kept)
++{
++    auto& session = Application::default_session();
++    auto is_kept = [&](StringView address) { return kept.contains(site_of(address)); };
++
++    for (auto const& cookie : session.cookie_jar->get_all_cookies()) {
++        // Ciasteczko osadzonej strony należy do tej, na której ją osadzono.
++        auto owner = cookie.partition_key.is_empty()
++            ? MUST(String::formatted("https://{}/", cookie.domain.bytes_as_string_view().trim("."sv, TrimMode::Left)))
++            : cookie.partition_key.to_utf8();
++        if (!is_kept(owner))
++            session.cookie_jar->delete_cookie({ cookie.name, cookie.domain, cookie.host_only, cookie.path, cookie.partition_key });
++    }
++    session.device_bound_sessions->remove_sessions_except(kept);
++
++    // Klucze danych to adresy stron, więc zaczynają się małą literą.
++    auto first = "a"_string;
++    auto end = "{"_string;
++    HashTable<String> storage_keys;
++    auto add = [&](Vector<String> const& keys) {
++        for (auto const& key : keys)
++            storage_keys.set(key);
++    };
++    add(session.storage_jar->storage_keys_in_range(first, end));
++    if (session.file_system_store)
++        add(session.file_system_store->storage_keys_in_range(first, end));
++    if (session.indexed_db_store)
++        add(session.indexed_db_store->storage_keys_in_range(first, end));
++    if (session.service_worker_store)
++        add(session.service_worker_store->storage_keys_in_range(first, end));
++    for (auto const& key : storage_keys) {
++        if (is_kept(key))
++            continue;
++        session.storage_jar->clear_storage_key(Web::StorageAPI::StorageEndpointType::LocalStorage, key);
++        if (session.file_system_store)
++            session.file_system_store->clear_storage_key(key);
++        IndexedDBRegistry::the().clear_site_data_of(session, key);
++        if (auto url = URL::Parser::basic_parse(key); url.has_value())
++            session.service_worker_registry->clear_site_data_of(Web::StorageAPI::obtain_a_storage_key_for_non_storage_purposes(url->origin()));
++    }
++
++    // Pamięć podręczna też potrafi rozpoznać powracającego, a wczyta się od nowa.
++    (void)Application::request_server_manager().clear_cache(UnixDateTime::earliest());
++}
++
++static HashTable<String> strings(JsonArray const& array)
++{
++    HashTable<String> strings;
++    array.for_each([&](JsonValue const& value) {
++        if (value.is_string())
++            strings.set(value.as_string());
++    });
++    return strings;
++}
++
++void apply(JsonObject const& rules)
++{
++    if (auto https_only = rules.get_bool("httpsOnly"sv); https_only.has_value())
++        s_https_only = *https_only;
++    if (auto allowed = rules.get_array("httpAllowed"sv); allowed.has_value())
++        s_http_allowed = strings(*allowed);
++    if (auto except = rules.get_array("clearExcept"sv); except.has_value()) {
++        HashTable<String> kept;
++        for (auto const& host : strings(*except))
++            kept.set(site_of(MUST(String::formatted("https://{}/", host))));
++        kept.remove(String {});
++        clear_site_data_except(kept);
++    }
++}
++
++}
+diff --git a/Libraries/LibWebView/BrowsingRules.h b/Libraries/LibWebView/BrowsingRules.h
+new file mode 100644
+index 00000000..fa9dc45a
+--- /dev/null
++++ b/Libraries/LibWebView/BrowsingRules.h
+@@ -0,0 +1,26 @@
++/*
++ * Copyright (c) 2026-present, the Majestic developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#pragma once
++
++#include <AK/JsonObject.h>
++#include <LibURL/URL.h>
++#include <LibWebView/Export.h>
++#include <LibWebView/Forward.h>
++
++// Majestic: tryb tylko HTTPS i czyszczenie danych stron. Majestic podaje je w kluczu „majestic” zmian ustawień.
++namespace WebView::BrowsingRules {
++
++// httpsOnly: bool, httpAllowed: [host], clearExcept: [host] (czyści dane wszystkich stron poza podanymi).
++WEBVIEW_API void apply(JsonObject const&);
++
++// Czy adres http:// tego hosta ma się otwierać tylko po HTTPS. Nazwy z sieci domowej zostają, bo nie mogą mieć certyfikatu.
++bool requires_https(StringView host);
++
++// Gdy strona przestawiona na HTTPS się nie otworzyła, prosi Majestic, żeby zapytał użytkownika.
++void navigation_failed(ViewImplementation const&, URL::URL const&);
++
++}
 diff --git a/Libraries/LibWebView/BrowsingSession.cpp b/Libraries/LibWebView/BrowsingSession.cpp
 index 0f6dec7c..7ae553ca 100644
 --- a/Libraries/LibWebView/BrowsingSession.cpp
@@ -523,13 +795,14 @@ index b2a05d9b..f4704176 100644
      OwnPtr<IndexedDBStore> indexed_db_store;
      OwnPtr<BlobURLStore> blob_url_store;
 diff --git a/Libraries/LibWebView/CMakeLists.txt b/Libraries/LibWebView/CMakeLists.txt
-index ebd584d3..b2b325a2 100644
+index ebd584d3..7cd774b8 100644
 --- a/Libraries/LibWebView/CMakeLists.txt
 +++ b/Libraries/LibWebView/CMakeLists.txt
-@@ -67,6 +67,7 @@ set(SOURCES
+@@ -67,6 +67,8 @@ set(SOURCES
      HistoryStore.cpp
      HostDisplay.cpp
      HybridSession.cpp
++    BrowsingRules.cpp
 +    DeviceBoundSessions.cpp
      HSTSStore.cpp
      ImageDecoderControlClient.cpp
@@ -557,10 +830,10 @@ index 3a8a1a8b..0c35a52b 100644
  
 diff --git a/Libraries/LibWebView/DeviceBoundSessions.cpp b/Libraries/LibWebView/DeviceBoundSessions.cpp
 new file mode 100644
-index 00000000..cde26575
+index 00000000..d9f35773
 --- /dev/null
 +++ b/Libraries/LibWebView/DeviceBoundSessions.cpp
-@@ -0,0 +1,817 @@
+@@ -0,0 +1,828 @@
 +/*
 + * Copyright (c) 2026-present, the Majestic developers.
 + *
@@ -882,6 +1155,17 @@ index 00000000..cde26575
 +            if (session->last_used >= since)
 +                removed.append(session);
 +        }
++    }
++    for (auto& session : removed)
++        remove(*session);
++}
++
++void DeviceBoundSessions::remove_sessions_except(HashTable<String> const& sites)
++{
++    Vector<NonnullRefPtr<Session>> removed;
++    for (auto const& [site, sessions] : m_sessions) {
++        if (!sites.contains(site))
++            removed.extend(sessions);
 +    }
 +    for (auto& session : removed)
 +        remove(*session);
@@ -1380,10 +1664,10 @@ index 00000000..cde26575
 +}
 diff --git a/Libraries/LibWebView/DeviceBoundSessions.h b/Libraries/LibWebView/DeviceBoundSessions.h
 new file mode 100644
-index 00000000..0313652a
+index 00000000..1e5522e9
 --- /dev/null
 +++ b/Libraries/LibWebView/DeviceBoundSessions.h
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,119 @@
 +/*
 + * Copyright (c) 2026-present, the Majestic developers.
 + *
@@ -1395,6 +1679,7 @@ index 00000000..0313652a
 +#include <AK/ByteBuffer.h>
 +#include <AK/Function.h>
 +#include <AK/HashMap.h>
++#include <AK/HashTable.h>
 +#include <AK/Optional.h>
 +#include <AK/RefCounted.h>
 +#include <AK/String.h>
@@ -1436,6 +1721,7 @@ index 00000000..0313652a
 +    void prepare_cookies(CookieJar&, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext, Function<void()> on_ready);
 +
 +    void remove_sessions_used_since(UnixDateTime);
++    void remove_sessions_except(HashTable<String> const& sites);
 +
 +    struct Rule {
 +        bool include { false };
@@ -1513,6 +1799,87 @@ index aa9522ee..6c4f8ab9 100644
  class DefaultBrowser;
  class DownloadStore;
  class Extension;
+diff --git a/Libraries/LibWebView/HSTSStore.cpp b/Libraries/LibWebView/HSTSStore.cpp
+index 55d08d44..b362ef15 100644
+--- a/Libraries/LibWebView/HSTSStore.cpp
++++ b/Libraries/LibWebView/HSTSStore.cpp
+@@ -9,6 +9,7 @@
+ #include <AK/Time.h>
+ #include <AK/Vector.h>
+ #include <LibDatabase/Database.h>
++#include <LibWebView/BrowsingRules.h>
+ #include <LibWebView/HSTSStore.h>
+ 
+ namespace WebView {
+@@ -161,7 +162,8 @@ bool HSTSStore::is_known_hsts_host(StringView domain)
+     }
+ 
+     // Otherwise, if no matches are found, the given domain name does not represent a Known HSTS Host.
+-    return false;
++    // Majestic: w trybie tylko HTTPS każda strona zachowuje się, jakby sama o to prosiła.
++    return BrowsingRules::requires_https(canonical);
+ }
+ 
+ void HSTSStore::remove_policies_observed_since(UnixDateTime since)
+diff --git a/Libraries/LibWebView/HelperProcess.cpp b/Libraries/LibWebView/HelperProcess.cpp
+index 4acd879d..8176a6cb 100644
+--- a/Libraries/LibWebView/HelperProcess.cpp
++++ b/Libraries/LibWebView/HelperProcess.cpp
+@@ -20,6 +20,7 @@
+ #include <LibCore/File.h>
+ #include <LibCore/Process.h>
+ #include <LibCore/System.h>
++#include <LibCore/Environment.h>
+ #include <LibSandbox/ConnectBroker.h>
+ #include <LibSandbox/Sandbox.h>
+ #include <LibURL/Parser.h>
+@@ -725,6 +726,10 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
+ 
+     auto sandbox_policy = RequestServer::sandbox_policy(request_server_options.certificates, substituted_files, disk_cache_directory.map([](auto const& directory) -> StringView { return directory; }));
+ 
++    // Majestic: folder z listą unieważnionych certyfikatów.
++    if (auto revocations = Core::Environment::get("MAJESTIC_CRLITE"sv); revocations.has_value())
++        sandbox_policy.allow(*revocations, Sandbox::Access::ReadOnly);
++
+     RefPtr<Requests::RequestControlClient> client;
+     TRY(launch_helper_process("ladybird-net"sv, move(arguments), sandbox_policy, is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<Process> {
+         auto [process, new_client] = TRY(Process::spawn<Requests::RequestControlClient>(ProcessType::RequestServer, options, capture_output));
+diff --git a/Libraries/LibWebView/NavigationLoader.cpp b/Libraries/LibWebView/NavigationLoader.cpp
+index 0dc43cd9..f5b0dc89 100644
+--- a/Libraries/LibWebView/NavigationLoader.cpp
++++ b/Libraries/LibWebView/NavigationLoader.cpp
+@@ -22,6 +22,7 @@
+ #include <LibWebCommon/HTML/XFrameOptions.h>
+ #include <LibWebCommon/MimeSniff/Resource.h>
+ #include <LibWebView/Application.h>
++#include <LibWebView/BrowsingRules.h>
+ #include <LibWebView/CanonicalBrowsingContext.h>
+ #include <LibWebView/CanonicalBrowsingContextGroup.h>
+ #include <LibWebView/CanonicalDocument.h>
+@@ -435,6 +436,10 @@ void NavigationLoader::hand_off_to_external_software(URL::URL const& url, URL::O
+ void NavigationLoader::report_navigation_failed(URL::URL const& url)
+ {
+     m_has_reported_navigation_failed = true;
++    if (m_navigable && m_navigable->is_top_level_traversable()) {
++        if (auto view = m_navigable->top_level_traversable().view(); view.has_value())
++            BrowsingRules::navigation_failed(*view, url);
++    }
+     if (auto* bidi = WebDriverBiDi::the(); bidi && m_navigable) {
+         bidi->navigation_failed(*m_navigable, { .id = m_request.navigation_id, .status = WebDriverBiDi::NavigationStatusType::Canceled, .url = url });
+     }
+diff --git a/Libraries/LibWebView/Process.cpp b/Libraries/LibWebView/Process.cpp
+index a1635211..7f053d5e 100644
+--- a/Libraries/LibWebView/Process.cpp
++++ b/Libraries/LibWebView/Process.cpp
+@@ -140,6 +140,8 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
+     static constexpr Array certificate_names {
+         "SSL_CERT_DIR"sv,
+         "SSL_CERT_FILE"sv,
++        // Majestic: gdzie jest lista unieważnionych certyfikatów.
++        "MAJESTIC_CRLITE"sv,
+     };
+     // libpulse reads these to find the audio server, and the Browser uses them to decide which server the audio
+     // clients may connect to.
 diff --git a/Libraries/LibWebView/ViewImplementation.cpp b/Libraries/LibWebView/ViewImplementation.cpp
 index 2c6d66fc..4db061ae 100644
 --- a/Libraries/LibWebView/ViewImplementation.cpp
@@ -1567,6 +1934,31 @@ index cbefb76a..abb0f511 100644
  
  if (WIN32)
      ladybird_windows_bin(Hub CONSOLE)
+diff --git a/Services/Hub/Operations.cpp b/Services/Hub/Operations.cpp
+index f6ccedba..72a48327 100644
+--- a/Services/Hub/Operations.cpp
++++ b/Services/Hub/Operations.cpp
+@@ -19,6 +19,7 @@
+ #include <LibRequests/Request.h>
+ #include <LibRequests/RequestClient.h>
+ #include <LibWebCommon/Loader/UserAgent.h>
++#include <LibWebView/BrowsingRules.h>
+ #include <LibWebView/BrowsingSession.h>
+ #include <LibWebView/CrashReportStore.h>
+ #include <LibWebView/DefaultBrowser.h>
+@@ -728,6 +729,12 @@ void hub_update_settings(u64 change_id, Arguments::UpdateSettings& arguments)
+     if (changes.is_error() || !changes.value().is_object())
+         return;
+ 
++    // Majestic: zasady, których Ladybird nie ma w swoich ustawieniach.
++    if (auto rules = changes.value().as_object().get_object("majestic"sv); rules.has_value()) {
++        WebView::BrowsingRules::apply(*rules);
++        return;
++    }
++
+     // NB: This process owns the settings, so what the UI did not change stays as it is here, however old its copy is.
+     auto settings = Application::settings().serialize_json();
+     WebView::Settings::apply_changes(settings.as_object(), changes.value().as_object());
 diff --git a/Services/Hub/main.cpp b/Services/Hub/main.cpp
 index 64164532..43059c5c 100644
 --- a/Services/Hub/main.cpp
@@ -1658,14 +2050,75 @@ index e76df4eb..a8a6bffa 100644
      look_up_known_hsts_host(int client_id, u64 lookup_id, String host) =|
      look_up_authentication_entry(int client_id, u64 lookup_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) =|
      prompt_for_credentials(int client_id, u64 prompt_id, u64 page_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) =|
+diff --git a/Services/RequestServer/Rust/Cargo.toml b/Services/RequestServer/Rust/Cargo.toml
+index 9ca6666c..c09189d4 100644
+--- a/Services/RequestServer/Rust/Cargo.toml
++++ b/Services/RequestServer/Rust/Cargo.toml
+@@ -25,6 +25,7 @@ liburl_rust = { path = "../../../Libraries/LibURL/Rust" }
+ libwebcommon_rust = { path = "../../../Libraries/LibWebCommon/Rust" }
+ rustc-demangle = "0.1"
+ serde_json = "1"
++sha2 = "0.10"
+ socket2 = "0.6"
+ tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+ 
+@@ -37,6 +38,7 @@ windows-sys = { version = "0.61", features = [
+     "Win32_Security_Cryptography",
+     "Win32_Storage_FileSystem",
+     "Win32_System_IO",
++    "Win32_System_Memory",
+     "Win32_System_Performance",
+     "Win32_System_SystemInformation",
+     "Win32_System_Threading",
 diff --git a/Services/RequestServer/Rust/src/aia.rs b/Services/RequestServer/Rust/src/aia.rs
-index db31bfbc..e84fa611 100644
+index db31bfbc..c647c210 100644
 --- a/Services/RequestServer/Rust/src/aia.rs
 +++ b/Services/RequestServer/Rust/src/aia.rs
-@@ -347,6 +347,20 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
-         return false;
-     }
+@@ -332,29 +332,64 @@ fn verification_failure(
+     failure
+ }
  
+-/// Returns whether an exception covers all failures. Otherwise records the rejected certificate and its errors for
++/// What the errors of a certificate and the exceptions of the user make of the result of a verification.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Verdict {
++    Unchanged,
++    Accepted,
++    #[cfg(windows)]
++    Revoked,
++}
++
++/// Accepts the certificate if an exception covers all failures. Otherwise records the rejected certificate and its errors for
+ /// review. `result` is what the verification of `context` returned.
+-fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int, collector: &AiaCollector) -> bool {
++fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int, collector: &AiaCollector) -> Verdict {
+     collector.clear_rejection();
+ 
+     let Some(leaf) = context.certificate() else {
+-        return false;
++        return Verdict::Unchanged;
+     };
+ 
+-    #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
++    #[cfg_attr(not(any(target_os = "macos", windows)), expect(unused_mut))]
+     let mut failure = verification_failure(context, result, leaf, &collector.host);
++
++    // Majestic: unieważnionego certyfikatu nie przywraca żaden wyjątek.
++    #[cfg(windows)]
++    if crate::revocation::is_revoked(leaf, context.chain().iter().chain(context.untrusted().iter())) {
++        failure.add(X509_V_ERR_CERT_REVOKED);
++        context.set_error(X509_V_ERR_CERT_REVOKED);
++        collector
++            .rejected_certificate
++            .replace(Some(failure.into_rejection(leaf.fingerprint())));
++        return Verdict::Revoked;
++    }
++
+     if result > 0 && failure.errors.is_none() {
+-        return false;
++        return Verdict::Unchanged;
++    }
++
 +    // OpenSSL only knows the roots that Windows has already put in its stores. If an unknown root is all that is wrong,
 +    // Windows decides, as it can fetch the root. Every other error still refuses the certificate.
 +    #[cfg(windows)]
@@ -1675,19 +2128,100 @@ index db31bfbc..e84fa611 100644
 +            let intermediates: Vec<CertificateRef<'_>> = context.untrusted().iter().collect();
 +            if crate::system_trust_verdict_windows::is_trusted_by_system(leaf, &intermediates, &collector.host) {
 +                context.set_error(X509_V_OK);
-+                return true;
++                return Verdict::Accepted;
 +            }
 +        }
-+    }
-+
+     }
+ 
      let fingerprint = leaf.fingerprint();
      if fingerprint.is_empty() {
-         return false;
+-        return false;
++        return Verdict::Unchanged;
+     }
+ 
+     if failure.is_decided_by_system_verifier {
+         #[cfg(not(target_os = "macos"))]
+-        return false;
++        return Verdict::Unchanged;
+ 
+         #[cfg(target_os = "macos")]
+         {
+@@ -364,7 +399,7 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
+             if collector.checks_host_name.get() {
+                 failure.add_system_verdict(leaf, &intermediates);
+                 if failure.errors.is_none() {
+-                    return false;
++                    return Verdict::Unchanged;
+                 }
+             } else {
+                 let certificates = std::iter::once(leaf)
+@@ -377,7 +412,7 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
+                         rejection: failure.into_rejection(fingerprint),
+                         certificates,
+                     }));
+-                return false;
++                return Verdict::Unchanged;
+             }
+         }
+     }
+@@ -396,13 +431,13 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
+     {
+         // curl checks SSL_get_verify_result() after the handshake, which reports the error left on the context.
+         context.set_error(X509_V_OK);
+-        return true;
++        return Verdict::Accepted;
+     }
+ 
+     collector
+         .rejected_certificate
+         .replace(Some(failure.into_rejection(fingerprint)));
+-    false
++    Verdict::Unchanged
+ }
+ 
+ /// Records any deferred system verification errors. Call this after curl rejects the certificate.
+@@ -488,16 +523,22 @@ fn verify(context: &mut VerificationContext<'_>, collector: Option<&AiaCollector
+     }
+ 
+     // Reverification needs the fetched intermediates before they are removed from the context.
+-    let (mut result, accepted_by_exception) = context.with_additional_untrusted(&untrusted, |context| {
++    let (mut result, verdict) = context.with_additional_untrusted(&untrusted, |context| {
+         let result = context.verify();
+-        let accepted_by_exception =
+-            site_collector.is_some_and(|collector| apply_certificate_exception(context, result, collector));
+-        (result, accepted_by_exception)
++        let verdict = site_collector.map_or(Verdict::Unchanged, |collector| {
++            apply_certificate_exception(context, result, collector)
++        });
++        (result, verdict)
+     });
+     drop(untrusted);
++    let accepted_by_exception = verdict == Verdict::Accepted;
+     if accepted_by_exception {
+         result = 1;
+     }
++    #[cfg(windows)]
++    if verdict == Verdict::Revoked {
++        return 0;
++    }
+ 
+     let checks_host_name = site_collector.is_some_and(|collector| collector.checks_host_name.get());
+ 
 diff --git a/Services/RequestServer/Rust/src/lib.rs b/Services/RequestServer/Rust/src/lib.rs
-index 40ade028..40a96565 100644
+index 40ade028..0a17a599 100644
 --- a/Services/RequestServer/Rust/src/lib.rs
 +++ b/Services/RequestServer/Rust/src/lib.rs
-@@ -39,6 +39,8 @@ mod stats_log;
+@@ -33,12 +33,18 @@ mod pipe;
+ mod request;
+ mod resource_substitution;
+ mod response_body_filter;
++#[cfg(windows)]
++mod revocation;
++#[cfg(windows)]
++mod revocation_list;
+ mod server;
+ mod socket;
+ mod stats_log;
  #[cfg(target_os = "macos")]
  mod system_trust_macos;
  #[cfg(windows)]
@@ -1719,10 +2253,18 @@ index 2fc64fe3..d1d260a2 100644
          // SAFETY: The context is alive, and its untrusted certificates stay as they are while it is borrowed.
          unsafe { CertificateStack::from_ptr(X509_STORE_CTX_get0_untrusted(self.as_ptr())) }
 diff --git a/Services/RequestServer/Rust/src/openssl_sys.rs b/Services/RequestServer/Rust/src/openssl_sys.rs
-index 1b94d3dd..6cf1c0f6 100644
+index 1b94d3dd..f2ecd311 100644
 --- a/Services/RequestServer/Rust/src/openssl_sys.rs
 +++ b/Services/RequestServer/Rust/src/openssl_sys.rs
-@@ -240,10 +240,14 @@ unsafe extern "C" {
+@@ -124,6 +124,7 @@ pub const X509_V_ERR_CERT_NOT_YET_VALID: c_int = 9;
+ pub const X509_V_ERR_CERT_HAS_EXPIRED: c_int = 10;
+ pub const X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: c_int = 18;
+ pub const X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN: c_int = 19;
++pub const X509_V_ERR_CERT_REVOKED: c_int = 23;
+ pub const X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: c_int = 20;
+ pub const X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE: c_int = 21;
+ pub const X509_V_ERR_CERT_UNTRUSTED: c_int = 27;
+@@ -240,10 +241,14 @@ unsafe extern "C" {
  }
  
  // Used only by the macOS system trust support.
@@ -1773,6 +2315,483 @@ index ff5650c1..c29d3009 100644
          // https://www.rfc-editor.org/rfc/rfc6797#section-8.1
          // If an HTTP response, received over a secure transport, includes an STS header field, conforming to the
          // grammar specified in Section 6.1, and there are no underlying secure transport errors or warnings, the UA
+diff --git a/Services/RequestServer/Rust/src/revocation.rs b/Services/RequestServer/Rust/src/revocation.rs
+new file mode 100644
+index 00000000..40d4b8ce
+--- /dev/null
++++ b/Services/RequestServer/Rust/src/revocation.rs
+@@ -0,0 +1,150 @@
++/*
++ * Copyright (c) 2026-present, the Majestic developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++//! Majestic: unieważnione certyfikaty z listy CRLite, którą Majestic pobiera od Mozilli. Sprawdzanie jest w całości
++//! lokalne, więc nikt się nie dowiaduje, jaka strona się otwiera. Certyfikat, którego lista nie zna, przechodzi.
++
++use std::ffi::OsStr;
++use std::fs::File;
++use std::os::windows::fs::OpenOptionsExt;
++use std::os::windows::io::AsRawHandle;
++use std::path::{Path, PathBuf};
++use std::sync::{Mutex, PoisonError};
++use std::time::{Duration, Instant};
++
++use windows_sys::Win32::Foundation::CloseHandle;
++use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
++use windows_sys::Win32::System::Memory::{
++    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
++};
++
++use crate::openssl::CertificateRef;
++use crate::revocation_list::List;
++
++/// Folder z listami. Nazwa listy zaczyna się od czasu, więc najnowsza jest ostatnia.
++const FOLDER_VARIABLE: &str = "MAJESTIC_CRLITE";
++const EXTENSION: &str = "crl";
++const NEW_LIST_CHECK_INTERVAL: Duration = Duration::from_secs(600);
++/// Pierwsza lista może pobrać się chwilę po starcie.
++const FIRST_LIST_CHECK_INTERVAL: Duration = Duration::from_secs(5);
++
++/// Plik widoczny w pamięci. Jest otwarty tak, że nikt inny nie może go tymczasem zmienić.
++struct MappedFile {
++    path: PathBuf,
++    view: MEMORY_MAPPED_VIEW_ADDRESS,
++    size: usize,
++    _file: File,
++}
++
++// SAFETY: Widok jest tylko do odczytu i nie zależy od wątku.
++unsafe impl Send for MappedFile {}
++
++impl MappedFile {
++    fn open(path: PathBuf) -> std::io::Result<Self> {
++        let file = File::options()
++            .read(true)
++            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
++            .open(&path)?;
++        let size = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
++        // SAFETY: Uchwyt pliku jest otwarty, a widok utrzymuje sekcję po zamknięciu jej uchwytu.
++        let view = unsafe {
++            let section = CreateFileMappingW(
++                file.as_raw_handle(),
++                std::ptr::null(),
++                PAGE_READONLY,
++                0,
++                0,
++                std::ptr::null(),
++            );
++            if section.is_null() {
++                return Err(std::io::Error::last_os_error());
++            }
++            let view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, size);
++            let error = std::io::Error::last_os_error();
++            CloseHandle(section);
++            if view.Value.is_null() {
++                return Err(error);
++            }
++            view
++        };
++        Ok(Self {
++            path,
++            view,
++            size,
++            _file: file,
++        })
++    }
++
++    fn bytes(&self) -> &[u8] {
++        // SAFETY: Widok ma tyle bajtów i istnieje tak długo jak ta struktura, a plik się nie zmienia.
++        unsafe { ak::slice_from_raw_parts(self.view.Value.cast_const().cast(), self.size) }
++    }
++}
++
++impl Drop for MappedFile {
++    fn drop(&mut self) {
++        // SAFETY: Widok powstał w open() i nic już z niego nie czyta.
++        unsafe { UnmapViewOfFile(self.view) };
++    }
++}
++
++struct State {
++    list: Option<MappedFile>,
++    checked_at: Option<Instant>,
++}
++
++static STATE: Mutex<State> = Mutex::new(State {
++    list: None,
++    checked_at: None,
++});
++
++fn newest_list(folder: &Path) -> Option<PathBuf> {
++    std::fs::read_dir(folder)
++        .ok()?
++        .filter_map(|entry| Some(entry.ok()?.path()))
++        .filter(|path| path.extension() == Some(OsStr::new(EXTENSION)))
++        .max()
++}
++
++impl State {
++    fn update(&mut self) {
++        let interval = if self.list.is_some() {
++            NEW_LIST_CHECK_INTERVAL
++        } else {
++            FIRST_LIST_CHECK_INTERVAL
++        };
++        if self.checked_at.is_some_and(|checked_at| checked_at.elapsed() < interval) {
++            return;
++        }
++        self.checked_at = Some(Instant::now());
++
++        let Some(path) = std::env::var_os(FOLDER_VARIABLE).and_then(|folder| newest_list(Path::new(&folder))) else {
++            return;
++        };
++        if self.list.as_ref().is_some_and(|list| list.path == path) {
++            return;
++        }
++        match MappedFile::open(path) {
++            Ok(list) if List::new(list.bytes()).is_some() => self.list = Some(list),
++            Ok(_) => eprintln!("The list of revoked certificates is damaged"),
++            Err(error) => eprintln!("Could not read the list of revoked certificates: {error}"),
++        }
++    }
++}
++
++/// Czy lista zna ten certyfikat jako unieważniony. `issuers` to certyfikaty, wśród których jest jego wystawca.
++pub fn is_revoked<'a>(leaf: CertificateRef<'_>, issuers: impl Iterator<Item = CertificateRef<'a>>) -> bool {
++    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
++    state.update();
++    let Some(list) = state.list.as_ref().and_then(|list| List::new(list.bytes())) else {
++        return false;
++    };
++    let Some(leaf) = leaf.to_der() else {
++        return false;
++    };
++    let issuers: Vec<Vec<u8>> = issuers.filter_map(CertificateRef::to_der).collect();
++    list.is_certificate_revoked(&leaf, &issuers)
++}
+diff --git a/Services/RequestServer/Rust/src/revocation_list.rs b/Services/RequestServer/Rust/src/revocation_list.rs
+new file mode 100644
+index 00000000..112bafcf
+--- /dev/null
++++ b/Services/RequestServer/Rust/src/revocation_list.rs
+@@ -0,0 +1,315 @@
++/*
++ * Copyright (c) 2026-present, the Majestic developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++//! Majestic: płaska postać listy CRLite. Układa ją Majestic (src/crl.rs), a czyta się ją prosto z pliku, więc procesy
++//! sieciowe mają jedną wspólną kopię w pamięci. Zasada działania: https://github.com/mozilla/clubcard
++
++use sha2::{Digest, Sha256};
++
++/// Publiczny dziennik i czas, w którym trafił do niego certyfikat.
++pub type LogTimestamp = ([u8; 32], u64);
++
++/// Liczby są 64-bitowe, little endian. Za nagłówkiem leżą kolejno: okresy (posortowane według dziennika), wystawcy
++/// (posortowani według skrótu klucza), kolumny filtrów, słowa filtrów i wyjątki.
++const MAGIC: &[u8; 8] = b"MAJCRL01";
++const HEADER_SIZE: usize = 48;
++const PERIOD_SIZE: usize = 56;
++const ISSUER_SIZE: usize = 112;
++const COLUMN_SIZE: usize = 16;
++/// Tyle słów filtru dotyczy jednego certyfikatu.
++const QUERY_WORDS: usize = 4;
++
++fn number(bytes: &[u8], index: usize) -> Option<usize> {
++    let start = index.checked_mul(8)?;
++    let bytes = bytes.get(start..start.checked_add(8)?)?;
++    usize::try_from(u64::from_le_bytes(bytes.try_into().ok()?)).ok()
++}
++
++/// Wpisy tablicy, których pierwsze 32 bajty to szukany klucz.
++fn records_of<'a>(table: &'a [u8], size: usize, key: &[u8; 32]) -> impl Iterator<Item = &'a [u8]> {
++    let (mut low, mut high) = (0, table.len() / size);
++    while low < high {
++        let middle = low.midpoint(high);
++        if table[middle * size..][..32] < key[..] {
++            low = middle + 1;
++        } else {
++            high = middle;
++        }
++    }
++    let key = *key;
++    table[low * size..].chunks_exact(size).take_while(move |record| record[..32] == key)
++}
++
++pub struct List<'a> {
++    periods: &'a [u8],
++    issuers: &'a [u8],
++    columns: &'a [u8],
++    words: &'a [u8],
++    exceptions: &'a [u8],
++}
++
++impl<'a> List<'a> {
++    pub fn new(file: &'a [u8]) -> Option<Self> {
++        let (header, mut rest) = file.split_at_checked(HEADER_SIZE)?;
++        if !header.starts_with(MAGIC) {
++            return None;
++        }
++        let mut part = |index, size| {
++            let (part, after) = rest.split_at_checked(number(header, index)?.checked_mul(size)?)?;
++            rest = after;
++            Some(part)
++        };
++        let list = Self {
++            periods: part(1, PERIOD_SIZE)?,
++            issuers: part(2, ISSUER_SIZE)?,
++            columns: part(3, COLUMN_SIZE)?,
++            words: part(4, 8)?,
++            exceptions: part(5, 1)?,
++        };
++        rest.is_empty().then_some(list)
++    }
++
++    /// Parzystość bitów kolumny wybranych przez równanie.
++    fn is_zero_in(&self, column: usize, start: usize, equation: [u64; QUERY_WORDS]) -> Option<bool> {
++        let column = self.columns.get(column.checked_mul(COLUMN_SIZE)?..)?;
++        let first = number(column, 0)?.checked_mul(8)?;
++        let size = number(column, 1)?.checked_mul(8)?;
++        let words = self.words.get(first..first.checked_add(size)?)?;
++        let word = |index| number(words, index).unwrap_or(0) as u64;
++        let (limb, shift) = (start / 64, start % 64);
++        let mut sum = 0;
++        for (i, coefficient) in equation.into_iter().enumerate() {
++            let mut bits = word(limb + i) >> shift;
++            if shift != 0 {
++                bits |= word(limb + i + 1) << (64 - shift);
++            }
++            sum ^= bits & coefficient;
++        }
++        Some(sum.count_ones() % 2 == 0)
++    }
++
++    fn has_exception(&self, start: usize, count: usize, serial: &[u8]) -> Option<bool> {
++        let mut rest = self.exceptions.get(start..)?;
++        for _ in 0..count {
++            let (length, after) = rest.split_first_chunk::<4>()?;
++            let (exception, after) = after.split_at_checked(u32::from_le_bytes(*length) as usize)?;
++            if exception == serial {
++                return Some(true);
++            }
++            rest = after;
++        }
++        Some(false)
++    }
++
++    /// Co mówi jeden filtr. Pola wystawcy są opisane w src/crl.rs.
++    fn is_revoked_in(&self, issuer: &[u8], equation: [u64; QUERY_WORDS], serial: &[u8]) -> Option<bool> {
++        let field = |index: usize| number(issuer, 4 + index);
++        let start_in = |size: usize, offset: usize| offset.saturating_add((equation[3] % size.max(1) as u64) as usize);
++        let (approximate_size, approximate_offset) = (field(1)?, field(2)?);
++        let (first_column, rank) = (field(5)?, field(6)?);
++        let is_inverted = field(7)? != 0;
++
++        let is_member = approximate_size != 0
++            && {
++                let start = start_in(approximate_size, approximate_offset);
++                // Kolumna 0 filtru to jego dokładna część, a po niej są przybliżone.
++                let mut fits = true;
++                for column in 1..=rank {
++                    fits = fits && self.is_zero_in(first_column.checked_add(column)?, start, equation)?;
++                }
++                fits
++            }
++            && self.is_zero_in(first_column, start_in(field(3)?, field(4)?), equation)?
++            && !self.has_exception(field(8)?, field(9)?, serial)?;
++        Some(is_member != is_inverted)
++    }
++
++    /// Czy którykolwiek z filtrów, które obejmują certyfikat, zna go jako unieważniony.
++    pub fn is_revoked(&self, issuer_key: &[u8], serial: &[u8], log_timestamps: &[LogTimestamp]) -> bool {
++        let issuer = <[u8; 32]>::from(Sha256::digest(issuer_key));
++        let digest = <[u8; 32]>::from(Sha256::new().chain_update(issuer).chain_update(serial).finalize());
++        let mut equation = [0; QUERY_WORDS];
++        for (coefficient, bytes) in equation.iter_mut().zip(digest.chunks_exact(8)) {
++            *coefficient = bytes.iter().rev().fold(0, |sum, &byte| sum << 8 | u64::from(byte));
++        }
++        equation[0] |= 1;
++
++        records_of(self.issuers, ISSUER_SIZE, &issuer).any(|record| {
++            let filter = number(record, 4);
++            let is_covered = log_timestamps.iter().any(|(log, timestamp)| {
++                records_of(self.periods, PERIOD_SIZE, log).any(|period| {
++                    let limit = |index| number(period, index).map(|limit| limit as u64);
++                    number(period, 4) == filter
++                        && limit(5).is_some_and(|low| low <= *timestamp)
++                        && limit(6).is_some_and(|high| *timestamp <= high)
++                })
++            });
++            is_covered && self.is_revoked_in(record, equation, serial) == Some(true)
++        })
++    }
++
++    /// `certificate` i certyfikaty, wśród których jest jego wystawca, w postaci DER.
++    pub fn is_certificate_revoked(&self, certificate: &[u8], issuers: &[Vec<u8>]) -> bool {
++        let Some(leaf) = fields_of(certificate) else {
++            return false;
++        };
++        issuers
++            .iter()
++            .filter_map(|issuer| fields_of(issuer))
++            // Pytanie o cudzego wystawcę dałoby przypadkową odpowiedź.
++            .filter(|issuer| issuer.subject == leaf.issuer)
++            .any(|issuer| self.is_revoked(issuer.public_key_info, leaf.serial, &leaf.log_timestamps))
++    }
++}
++
++/// Pierwszy element DER: jego znacznik, zawartość, całość razem z nagłówkiem i to, co jest za nim.
++fn der_element(bytes: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
++    let (&tag, rest) = bytes.split_first()?;
++    let (&first, rest) = rest.split_first()?;
++    let (length, rest) = match first {
++        0..=0x7f => (usize::from(first), rest),
++        0x81..=0x84 => {
++            let (length, rest) = rest.split_at_checked(usize::from(first & 0x7f))?;
++            (length.iter().fold(0, |sum, &byte| sum << 8 | usize::from(byte)), rest)
++        }
++        _ => return None,
++    };
++    let (content, rest) = rest.split_at_checked(length)?;
++    Some((tag, content, &bytes[..bytes.len() - rest.len()], rest))
++}
++
++fn der_content(bytes: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
++    let (tag, content, _, rest) = der_element(bytes)?;
++    (tag == expected_tag).then_some((content, rest))
++}
++
++const SEQUENCE: u8 = 0x30;
++const INTEGER: u8 = 0x02;
++const OBJECT_IDENTIFIER: u8 = 0x06;
++const OCTET_STRING: u8 = 0x04;
++
++/// RFC 5280, 4.1. Pola certyfikatu, których potrzebuje lista.
++struct Fields<'a> {
++    serial: &'a [u8],
++    issuer: &'a [u8],
++    subject: &'a [u8],
++    public_key_info: &'a [u8],
++    /// Kiedy certyfikat trafił do których publicznych dzienników. Lista mówi tylko o okresach, które obejmuje.
++    log_timestamps: Vec<LogTimestamp>,
++}
++
++fn fields_of(certificate: &[u8]) -> Option<Fields<'_>> {
++    let (certificate, _) = der_content(certificate, SEQUENCE)?;
++    let (mut rest, _) = der_content(certificate, SEQUENCE)?;
++    // version [0], tylko gdy jest
++    if rest.first() == Some(&0xa0) {
++        rest = der_element(rest)?.3;
++    }
++    let (serial, rest) = der_content(rest, INTEGER)?;
++    let (_, _, _, rest) = der_element(rest)?; // signature
++    let (_, _, issuer, rest) = der_element(rest)?;
++    let (_, _, _, rest) = der_element(rest)?; // validity
++    let (_, _, subject, rest) = der_element(rest)?;
++    let (_, _, public_key_info, mut rest) = der_element(rest)?;
++
++    let mut log_timestamps = Vec::new();
++    while !rest.is_empty() {
++        let (tag, content, _, next) = der_element(rest)?;
++        // extensions [3]
++        if tag == 0xa3 {
++            log_timestamps = log_timestamps_in(content).unwrap_or_default();
++        }
++        rest = next;
++    }
++    Some(Fields {
++        serial,
++        issuer,
++        subject,
++        public_key_info,
++        log_timestamps,
++    })
++}
++
++fn log_timestamps_in(extensions: &[u8]) -> Option<Vec<LogTimestamp>> {
++    // 1.3.6.1.4.1.11129.2.4.2
++    const TIMESTAMP_LIST: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02];
++    let (mut extensions, _) = der_content(extensions, SEQUENCE)?;
++    while !extensions.is_empty() {
++        let (extension, next) = der_content(extensions, SEQUENCE)?;
++        extensions = next;
++        let (identifier, rest) = der_content(extension, OBJECT_IDENTIFIER)?;
++        if identifier != TIMESTAMP_LIST {
++            continue;
++        }
++        let (value, _) = der_content(rest, OCTET_STRING)?;
++        let (list, _) = der_content(value, OCTET_STRING)?;
++        return parse_timestamp_list(list);
++    }
++    Some(Vec::new())
++}
++
++/// RFC 6962, 3.3: lista i każdy jej element zaczynają się długością (u16).
++fn parse_timestamp_list(list: &[u8]) -> Option<Vec<LogTimestamp>> {
++    fn take(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
++        let (length, rest) = bytes.split_first_chunk::<2>()?;
++        rest.split_at_checked(usize::from(u16::from_be_bytes(*length)))
++    }
++    let (mut list, _) = take(list)?;
++    let mut timestamps = Vec::new();
++    while !list.is_empty() {
++        let (entry, next) = take(list)?;
++        list = next;
++        let (&version, entry) = entry.split_first()?;
++        if version != 0 {
++            continue;
++        }
++        let (log, entry) = entry.split_first_chunk::<32>()?;
++        let (timestamp, _) = entry.split_first_chunk::<8>()?;
++        timestamps.push((*log, u64::from_be_bytes(*timestamp)));
++    }
++    Some(timestamps)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn der_lengths() {
++        assert_eq!(der_content(&[4, 2, 7, 8, 9], OCTET_STRING), Some((&[7u8, 8][..], &[9u8][..])));
++        let mut long = vec![4, 0x82, 1, 0];
++        long.extend([5; 256]);
++        assert_eq!(der_content(&long, OCTET_STRING).unwrap().0.len(), 256);
++        for bad in [&[][..], &[4], &[4, 3, 1, 2], &[4, 0x80, 0, 0], &[4, 0x85, 1, 1, 1, 1, 1], &[4, 0x84, 0xff, 0xff, 0xff, 0xff]] {
++            assert!(der_element(bad).is_none());
++        }
++    }
++
++    #[test]
++    fn timestamp_lists() {
++        let mut entry = vec![0];
++        entry.extend([3; 32]);
++        entry.extend(1_700_000_000_000u64.to_be_bytes());
++        entry.extend([0, 0, 4, 3, 0, 0]);
++        let mut list = vec![0, entry.len() as u8 + 2, 0, entry.len() as u8];
++        list.extend(&entry);
++        assert_eq!(parse_timestamp_list(&list), Some(vec![([3; 32], 1_700_000_000_000)]));
++        assert!(parse_timestamp_list(&list[..list.len() - 1]).is_none());
++    }
++
++    #[test]
++    fn damaged_lists() {
++        let mut empty = MAGIC.to_vec();
++        empty.resize(HEADER_SIZE, 0);
++        assert!(List::new(&empty).is_some_and(|list| !list.is_certificate_revoked(&[SEQUENCE, 3, SEQUENCE, 1, 0], &[vec![]])));
++        assert!(List::new(&empty[..HEADER_SIZE - 1]).is_none());
++        for (index, value) in [(0, 0), (8, 1), (15, 0xff), (16, 1), (40, 1)] {
++            let mut damaged = empty.clone();
++            damaged[index] = value;
++            assert!(List::new(&damaged).is_none());
++        }
++    }
++}
 diff --git a/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs b/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs
 new file mode 100644
 index 00000000..b78b6ed1

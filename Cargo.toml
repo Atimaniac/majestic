@@ -1,6 +1,6 @@
 [package]
 name = "majestic"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Majestic: lekka przeglądarka na Ladybirdzie z interfejsem w Slint"
 publish = false
@@ -32,6 +32,7 @@ windows = { version = "0.62", features = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3.6", features = ["json"] }
+clubcard-crlite = "0.6.2"
 argon2 = "0.6"
 chacha20poly1305 = "0.11"
 sha2 = "0.11"

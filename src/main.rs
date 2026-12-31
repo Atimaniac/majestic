@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod ads; mod app; mod cipher; mod gpu; mod guard; mod keys; mod marks; mod shield; mod store; mod sync; mod vault; mod wake; mod web; mod win;
+mod ads; mod app; mod cipher; mod crl; mod gpu; mod guard; mod keys; mod marks; mod shield; mod store; mod sync; mod vault; mod wake; mod web; mod win;
 slint::include_modules!();
 
 /// Plik w folderze danych, które otworzy tylko Majestic ze strażnikiem.

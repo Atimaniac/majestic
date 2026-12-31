@@ -51,6 +51,14 @@ Majestic implements the core of [Device Bound Session Credentials](https://w3c.g
 
 The optional Google Drive backup is encrypted with your own password **before** it leaves the computer. It goes to a hidden app folder, and Majestic cannot see your other Drive files.
 
+### Private connections
+
+- **HTTPS-only mode**, on by default. Every website is opened over an encrypted connection. If a website does not support it, Majestic asks first and warns you what others on the network could see or change. Devices on your home network open as before.
+- **Revoked certificates are refused.** When a certificate is stolen or issued by mistake, its issuer revokes it. Majestic downloads Mozilla's [CRLite](https://github.com/mozilla/crlite) list of revoked certificates and checks every connection against it on your computer, so nobody learns which websites you visit. A revoked certificate cannot be bypassed.
+- **Global Privacy Control**, on by default. Websites are told not to sell or share your data. In some places, such as California, they must respect it.
+- **Encrypted DNS** with Cloudflare or Quad9, off by default. Your internet provider no longer sees the names you look up, but the chosen company does. Names from your home network still go to Windows.
+- **Cookie cleaning** on demand or after closing the browser, with a list of websites to keep signed in. It also removes localStorage, IndexedDB, website files, service workers and the page cache.
+
 ### What it does not protect against
 
 Security claims are only useful with their limits:
@@ -59,6 +67,10 @@ Security claims are only useful with their limits:
 - A program on your account can still watch the screen or click inside the Majestic window.
 - The **portable version has no guard**. Another program on your account could ask Windows and the TPM to unlock the profile key.
 - History, bookmarks, the list of open tabs, the page cache and files that websites store for themselves are **not** encrypted.
+- The CRLite list is updated every 12 hours and does not cover every certificate issuer. A certificate the list does not know is accepted. The check also starts only after the first download, a few seconds after the first start.
+- HTTPS-only mode does not cover addresses written as numbers, such as `http://203.0.113.5`. They open with a warning icon.
+- With encrypted DNS your internet provider can still see which servers you connect to, and usually their names.
+- Cleaning after closing happens at the next start, before the first page opens. Until then the data stays on the disk, encrypted as described above, except for website files and the page cache.
 - Clearing the TPM makes saved sessions unreadable. Reinstalling Windows makes both sessions and the vault unreadable, so keep a Google Drive backup of your passwords.
 
 ## Download

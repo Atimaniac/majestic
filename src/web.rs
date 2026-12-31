@@ -34,6 +34,7 @@ fn start() -> Result<(), String> {
     if !gpu { args.push("--force-cpu-painting".into()); }
     args.extend(lists.iter().map(|l| format!("--content-blocker-list={}", l.display())));
     let mut env = vec![("MAJESTIC_KLUCZ", "stdin".into())];
+    env.push(("MAJESTIC_CRLITE", crate::crl::folder().into()));
     // Tym łącznik uruchomi Majestic z powrotem, gdyby zamknął go sterownik karty.
     if let Ok(e) = std::env::current_exe() { env.push(("MAJESTIC_EXE", e.into())); }
     // Przez to połączenie silnik podpisuje sesje przypięte do tego komputera.
@@ -61,6 +62,10 @@ fn start() -> Result<(), String> {
     let dark = with(|a| a.set.dark);
     send(json!({"c": "dark", "on": dark}));
     shield();
+    rules();
+    // Silnik robi to przed wczytaniem pierwszej strony. Restart w trakcie pracy niczego nie czyści.
+    static CLEARED: std::sync::Once = std::sync::Once::new();
+    CLEARED.call_once(|| if with(|a| a.set.forget) && !std::env::args().any(|a| a == crate::wake::ARG) { forget(); });
     app::show_active();
     Ok(())
 }
@@ -125,6 +130,27 @@ pub fn shield() {
     let off: Vec<String> = off.iter().flat_map(|h| [h.clone(), format!("www.{h}")]).collect();
     send(json!({"c": "set", "s": {"contentBlockers": {"enabled": on, "disabledSites": off}}}));
 }
+/// Serwery DNS przez HTTPS, w kolejności z ustawień po „Windows”.
+const DNS: [&str; 2] = ["1.1.1.1", "9.9.9.9"];
+fn dns(choice: i32) -> Value {
+    // Nazwy z sieci domowej zna tylko router, więc pyta o nie Windows.
+    let local = ["local", "lan", "home", "internal", "localdomain", "home.arpa"];
+    match usize::try_from(choice - 1).ok().and_then(|i| DNS.get(i)) {
+        Some(s) => json!({"mode": "custom", "server": s, "port": 443, "type": "https", "path": "/dns-query", "auto": false, "dnssec": false, "exceptions": local}),
+        None => json!({"mode": "system"}),
+    }
+}
+/// Tylko HTTPS, sygnał prywatności i DNS.
+pub fn rules() {
+    let (gpc, d, https, ok) = with(|a| (a.set.gpc, a.set.dns, a.set.https, a.set.http_ok.iter().chain(&a.http_once).cloned().collect::<Vec<_>>()));
+    send(json!({"c": "set", "s": {"globalPrivacyControl": gpc, "dnsSettings": dns(d)}}));
+    send(json!({"c": "set", "s": {"majestic": {"httpsOnly": https, "httpAllowed": ok}}}));
+}
+/// Usuwa ciasteczka i dane wszystkich stron poza zachowanymi.
+pub fn forget() {
+    let keep = with(|a| a.set.keep.clone());
+    send(json!({"c": "set", "s": {"majestic": {"clearExcept": keep}}}));
+}
 /// Procesy silnika z poprzedniego pytania; od razu zadaje następne.
 pub fn pids() -> Vec<u32> {
     if running() { send(json!({"c": "pids"})); }
@@ -171,6 +197,7 @@ fn page(id: i32, e: Event) {
         }),
         "hover" => app::status(&e.url),
         "crash" => app::failed(Some(id)),
+        "http" => app::allow_http(id, &e.url),
         "close" => act("tab-close", id),
         "activate" => act("tab", id),
         "full" => app::fullscreen(e.on),
@@ -194,6 +221,8 @@ mod tests {
         let e: Event = serde_json::from_str(r#"{"e":"icon","v":3,"w":1,"h":1,"px":"AQID/w=="}"#).unwrap();
         assert!(e.v == 3 && icon(&e).is_some());
         assert!(icon(&Event { w: 2, ..e }).is_none());
+        assert!(dns(0)["mode"] == "system" && dns(9)["mode"] == "system" && dns(-1)["mode"] == "system");
+        assert!(dns(1)["server"] == "1.1.1.1" && dns(2)["server"] == "9.9.9.9");
         assert!(!real("about:blank") && real("https://a.pl/"));
         assert!(serde_json::from_str::<Event>(r#"{"e":"state","v":1,"zoom":1.0,"nowe_pole":[1]}"#).is_ok());
     }

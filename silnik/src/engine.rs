@@ -409,7 +409,12 @@ impl Engine {
             VIEW_REQUEST_DATE_PICKER => { let (v, p): (u64, u64) = (d.decode()?, d.decode()?); post!(self, VIEW_DATE_PICKER_CLOSED, v, p, None::<Utf16String>); }
             VIEW_REQUEST_COLOR_PICKER => { let (v, p): (u64, u64) = (d.decode()?, d.decode()?); post!(self, VIEW_COLOR_PICKER_UPDATE, v, p, None::<u32>, 1i32); }
             EXTERNAL_URL_RESOLVE_HANDLER => { let r: u64 = d.decode()?; post!(self, EXTERNAL_URL_HANDLER_RESOLVED, r, None::<u64>, *"", false); }
-            APP_DISPLAY_ERROR_DIALOG => emit(json!({"e": "note", "v": 0, "text": text(&d.decode()?)})),
+            APP_DISPLAY_ERROR_DIALOG => {
+                let t = text(&d.decode()?);
+                let Some((v, u)) = plain_page(&t) else { emit(json!({"e": "note", "v": 0, "text": t})); return Ok(()) };
+                let host = u.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").to_string();
+                dialogs::confirm(format!("Nie udało się otworzyć strony {host} szyfrowanym połączeniem.\n\nBez szyfrowania inni w sieci mogą podejrzeć albo podmienić to, co przesyłasz. Nie wpisuj tam haseł.\n\nOtworzyć mimo to?"), dialogs::Kind::No, move |_, ok| if ok { emit(json!({"e": "http", "v": v, "url": u})); });
+            }
             VIEW_REQUEST_FILE_PICKER => {
                 let (v, p): (u64, u64) = (d.decode()?, d.decode()?);
                 dialogs::pick_file(move |e, f| {
@@ -472,6 +477,11 @@ fn ui_info() -> Result<String, EncodeError> {
     Ok(e.finish().0.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Prośba o zgodę na stronę bez HTTPS: „majestic-http <karta> <adres>”. Dodaje ją do Huba ladybird.patch.
+fn plain_page(t: &str) -> Option<(u64, String)> {
+    let (v, u) = t.strip_prefix("majestic-http ")?.split_once(' ')?;
+    Some((v.parse().ok()?, u.starts_with("http://").then(|| u.to_string())?))
+}
 /// Wolna nazwa w folderze Pobrane.
 fn download_path(name: &str) -> String {
     let dir = std::env::var("USERPROFILE").unwrap_or_default() + "\\Downloads\\";
@@ -479,4 +489,10 @@ fn download_path(name: &str) -> String {
     let name = if name.is_empty() { "pobrane" } else { &name };
     let (stem, ext) = name.rfind('.').map_or((name, ""), |i| name.split_at(i));
     (0..1000).map(|n| if n == 0 { format!("{dir}{name}") } else { format!("{dir}{stem} ({n}){ext}") }).find(|p| !Path::new(p).exists()).unwrap_or_else(|| format!("{dir}{name}"))
+}
+#[cfg(test)]
+#[test]
+fn asks_only_about_plain_pages() {
+    assert_eq!(plain_page("majestic-http 7 http://a.pl/x y"), Some((7, "http://a.pl/x y".into())));
+    assert!(plain_page("majestic-http 7 https://a.pl/").is_none() && plain_page("majestic-http x http://a.pl/").is_none() && plain_page("Inny błąd").is_none());
 }
