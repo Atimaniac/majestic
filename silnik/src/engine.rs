@@ -120,12 +120,12 @@ pub struct Engine {
     stores: HashMap<u64, Stores>,
 }
 impl Engine {
-    pub fn connect(dir: &Path, mut args: Vec<String>) -> Result<Self, String> {
+    pub fn connect(dir: &Path, mut args: Vec<String>, key: Option<&[u8; 32]>) -> Result<Self, String> {
         args.push(format!("--ui-info={}", ui_info().map_err(|e| format!("{e:?}"))?));
         args.push(format!("--ui-pid={}", std::process::id()));
         let theme = |n: &str| ["../share/Lagom/themes", "share/Lagom/themes", "themes"].iter().find_map(|d| theme(&dir.join(d).join(n)).ok()).ok_or("Brak plików motywu Ladybirda.");
         let (light, dark_theme) = (theme("Default.ini")?, theme("Dark.ini")?);
-        let t = hub::spawn(dir, &args).map_err(|e| format!("Silnik nie wstał: {e}"))?;
+        let t = hub::spawn(dir, &args, key).map_err(|e| format!("Silnik nie wstał: {e}"))?;
         let (hub, inbox) = Connection::new(t, |a| crate::call(Call::Arrived(a)));
         let e = Self { hub, inbox: Some(inbox), light, dark_theme, size: Size { w: 1200, h: 800 }, ratio: 1.0, dark: false, shown: 0, next_input: 1, change: 1, stores: HashMap::new() };
         e.ask::<Any, { server::INITIALIZE }>(Box::new(|_| Ok(()))).ok_or("Hub nie przyjął połączenia")?;

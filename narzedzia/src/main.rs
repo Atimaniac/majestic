@@ -6,7 +6,8 @@ type Res<T> = Result<T, Box<dyn Error>>;
 const HELP: &str = "Polecenia:
   silnik <źródła Ladybirda> <folder silnik>              buduje łącznik majestic-silnik.exe i kładzie go w <folder silnik>/bin
   zbierz <Build/release Ladybirda> <folder silnik>       kopiuje potrzebne pliki silnika
-  portable <Majestic.exe> <folder silnik> <folder Microsoft.VC143.CRT> <źródła Ladybirda> <plik zip>";
+  portable <Majestic.exe> <folder silnik> <folder Microsoft.VC143.CRT> <źródła Ladybirda> <plik zip>
+  program <Majestic.exe> <majestic-straznik.exe> <folder silnik> <folder Microsoft.VC143.CRT> <źródła Ladybirda> <pusty folder>   pliki dla instalator.iss";
 const SERVICES: [&str; 11] = ["hub", "probe", "gpu", "net", "render", "image", "media", "video", "audio", "camera", "webrtc"];
 const RUNTIME: [&str; 4] = ["msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
 
@@ -127,11 +128,30 @@ fn licences(ladybird: &Path) -> Res<String> {
     out += &format!("{line}\nBiblioteki bez własnego pliku licencji (obowiązuje licencja w nawiasie):\n{}\n", missing.join("\n"));
     Ok(out)
 }
-fn portable(exe: &Path, engine: &Path, crt: &Path, ladybird: &Path, out: &Path) -> Res<()> {
-    let mut l = BTreeMap::from([("Majestic.exe".to_string(), exe.to_path_buf()), ("README.md".into(), repo().join("README.md")), ("silnik/LICENCJA-Ladybird.txt".into(), repo().join("silnik/LICENCJA-Ladybird.txt"))]);
+/// Wspólna zawartość wersji portable i instalatora.
+fn contents(exe: &Path, engine: &Path, crt: &Path) -> Res<BTreeMap<String, PathBuf>> {
+    let mut l = BTreeMap::from([("Majestic.exe".to_string(), exe.to_path_buf()), ("README.md".into(), repo().join("README.md")), ("silnik/LICENCJA-Ladybird.txt".into(), repo().join("silnik/LICENCJA-Ladybird.txt")), ("silnik/LICENCJA-SQLite3MC.txt".into(), repo().join("silnik/LICENCJA-SQLite3MC.txt"))]);
     for f in files(engine)? { l.insert(format!("silnik/{}", f.strip_prefix(engine)?.to_string_lossy().replace('\\', "/")), f); }
     for n in RUNTIME { l.insert(format!("silnik/bin/{n}"), crt.join(n)); }
     if !l.contains_key("silnik/bin/majestic-silnik.exe") { return Err("Brak łącznika. Najpierw uruchom polecenie silnik.".into()); }
+    Ok(l)
+}
+fn program(exe: &Path, guard: &Path, engine: &Path, crt: &Path, ladybird: &Path, out: &Path) -> Res<()> {
+    let mut l = contents(exe, engine, crt)?;
+    l.insert("majestic-straznik.exe".into(), guard.into());
+    if out.exists() && fs::read_dir(out)?.next().is_some() { return Err("Folder na program nie jest pusty.".into()); }
+    for (n, f) in &l {
+        let to = out.join(n);
+        fs::create_dir_all(to.parent().ok_or("folder")?)?;
+        fs::copy(f, &to).map_err(|e| format!("{}: {e}", f.display()))?;
+    }
+    fs::write(out.join("straznik.json"), r#"{"name":"MajesticStraznik"}"#)?;
+    fs::write(out.join("LICENCJE-Majestic.txt"), licences(ladybird)?)?;
+    println!("{} plików", l.len() + 2);
+    Ok(())
+}
+fn portable(exe: &Path, engine: &Path, crt: &Path, ladybird: &Path, out: &Path) -> Res<()> {
+    let l = contents(exe, engine, crt)?;
     let mut z = zip::ZipWriter::new(fs::File::create(out)?);
     let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(9));
     for (n, f) in &l {
@@ -156,6 +176,7 @@ fn main() -> Res<()> {
         ("silnik", [ladybird, to]) => build_bridge(ladybird, to),
         ("zbierz", [from, to]) => collect(from, to),
         ("portable", [exe, engine, crt, ladybird, out]) => portable(exe, engine, crt, ladybird, out),
+        ("program", [exe, guard, engine, crt, ladybird, out]) => program(exe, guard, engine, crt, ladybird, out),
         _ => Err(HELP.into()),
     }
 }

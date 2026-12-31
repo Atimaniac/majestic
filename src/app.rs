@@ -1,5 +1,5 @@
 //! Stan przeglądarki: karty, polecenia i połączenie interfejsu z silnikiem.
-use crate::{Account as UiAccount, Item, Main, Prefs, TabInfo, Theme, ads, marks, store::{self, *}, sync, vault::{self, Vault}, web, win};
+use crate::{Account as UiAccount, Item, Main, Prefs, TabInfo, Theme, ads, marks, store::{self, *}, sync, vault::{self, Vault}, wake, web, win};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
@@ -46,6 +46,20 @@ impl App {
         store::save("ustawienia.json", self.set.clone());
         let urls: Vec<String> = self.tabs.iter().filter(|t| !t.private && !t.url.is_empty()).map(|t| t.url.clone()).collect();
         store::save("karty.json", urls);
+    }
+    /// Hasło kopii na Dysku Google leży w sejfie, jeśli sejf ma PIN. Inaczej kopia byłaby obejściem PIN-u.
+    fn save_account(&mut self) -> bool {
+        if !self.vault.has_pin() { return self.account.save(); }
+        if !self.vault.closed() && self.account.pass != *self.vault.copy_pass {
+            self.vault.copy_pass = self.account.pass.clone().into();
+            if !self.vault.save() { return false; }
+        }
+        sync::Account { pass: String::new(), ..self.account.clone() }.save()
+    }
+    fn close_vault(&mut self) -> bool {
+        let y = self.vault.close();
+        if y { zeroize::Zeroize::zeroize(&mut self.account.pass); }
+        y
     }
     fn hints(&self, q: &str) -> Vec<Item> {
         let q = q.trim().to_lowercase();
@@ -328,12 +342,34 @@ fn import_marks(r: Result<Vec<Bookmark>, String>) {
         Err(e) => note(&e),
     }
 }
+const CLOSED: &str = "Najpierw otwórz sejf (kłódka na pasku).";
+/// Zamyka sejf na PIN: po bezczynności, po zablokowaniu Windows i na życzenie.
+pub fn close_vault(why: &str) {
+    if with(|a| a.close_vault()) { note(why); show_passwords(); show_prefs(); }
+}
+fn open_vault(pin: &str) -> bool {
+    let ok = with(|a| { let ok = a.vault.unlock(pin); if ok { a.account.pass = a.vault.copy_pass.to_string(); } ok });
+    if ok { show_passwords(); show_prefs(); } else { note("To nie jest PIN tego sejfu."); }
+    ok
+}
+/// Pusty PIN usuwa zabezpieczenie.
+fn set_pin(pin: &str) -> bool {
+    let ok = with(|a| {
+        if a.vault.closed() { return false; }
+        a.vault.copy_pass = a.account.pass.clone().into();
+        // Hasło kopii musi najpierw trafić w nowe miejsce, a dopiero potem zniknąć ze starego.
+        a.vault.set_pin((!pin.is_empty()).then_some(pin)) && a.save_account()
+    });
+    note(match (ok, pin.is_empty()) { (true, true) => "Sejf nie ma już PIN-u.", (true, false) => "Sejf ma PIN i zamyka się po 5 minutach bez używania.", _ => "Nie udało się zmienić PIN-u." });
+    show_passwords();
+    ok
+}
 fn show_passwords() {
     let (v, n, csv) = with(|a| {
         let q = a.find_pass.to_lowercase();
         (a.vault.items.iter().enumerate().filter(|(_, l)| q.is_empty() || l.origin.contains(&q) || l.user.to_lowercase().contains(&q)).map(|(i, l)| item(i as i32, l.origin.split("://").last().unwrap_or(""), &l.user, "")).collect(), a.vault.items.len(), a.csv.is_some())
     });
-    if let Some(u) = ui() { u.set_passwords(list(v)); u.set_pass_total(n as i32); u.set_csv_left(csv); u.set_vault_locked(with(|a| a.vault.locked)); }
+    if let Some(u) = ui() { u.set_passwords(list(v)); u.set_pass_total(n as i32); u.set_csv_left(csv); u.set_vault_locked(with(|a| a.vault.locked)); u.set_vault_pin(with(|a| if a.vault.closed() { 1 } else if a.vault.has_pin() { 2 } else { 0 })); }
     refresh();
 }
 fn show_history() {
@@ -363,7 +399,7 @@ fn pref(k: &str, v: i32) {
     with(|a| { match k {
         "tint" => a.set.tint = v, "search" => a.set.search = v, "ads" => a.set.ads = on, "cookies" => a.set.cookies = on, "gpu" => a.set.gpu = on,
         "sleep" => a.set.sleep = v, "restore" => a.set.restore = on, "dark" => a.set.dark = on, "bar" => a.set.bar = on,
-        "acc-pass" => { a.account.with_passwords = on; a.account.save(); } "acc-hist" => { a.account.with_history = on; a.account.save(); }
+        "acc-pass" => { a.account.with_passwords = on; a.save_account(); } "acc-hist" => { a.account.with_history = on; a.save_account(); }
         _ => {}
     } a.sig += 1; a.dirty = true; });
     match k {
@@ -391,12 +427,13 @@ fn background<T: Send + 'static>(job: impl FnOnce() -> Result<T, String> + Send 
     });
 }
 fn push() {
+    if with(|a| a.vault.closed()) { return note(CLOSED); }
     let (acc, p, sig) = with(|a| {
         let c = a.account.clone();
         (c.clone(), sync::Profile { nick: c.nick.clone(), settings: a.set.clone(), bookmarks: a.marks.clone(), tabs: a.tabs.iter().filter(|t| !t.private && !t.url.is_empty()).map(|t| t.url.clone()).collect(),
             history: if c.with_history { a.history.clone() } else { vec![] }, logins: if c.with_passwords { a.vault.items.clone() } else { vec![] } }, a.sig)
     });
-    background(move || sync::push(&sync::Api::default(), &acc, &p), move |_| { with(|a| { a.account.last = now(); a.synced = sig; a.account.save(); }); "Kopia profilu jest na Twoim Dysku Google.".into() });
+    background(move || sync::push(&sync::Api::default(), &acc, &p), move |_| { with(|a| { a.account.last = now(); a.synced = sig; a.save_account(); }); "Kopia profilu jest na Twoim Dysku Google.".into() });
 }
 fn restore(p: sync::Profile) -> String {
     let (n, urls) = with(|a| {
@@ -407,8 +444,8 @@ fn restore(p: sync::Profile) -> String {
         a.visited = true;
         for v in p.history { if !a.history.contains(&v) { a.history.push(v); } }
         a.history.sort_by_key(|v| v.time);
-        let n = a.vault.merge(p.logins);
-        a.vault.save();
+        // Sejf mógł się zamknąć w trakcie pobierania.
+        let n = if a.vault.closed() { (0, 0) } else { let n = a.vault.merge(p.logins); a.vault.save(); n };
         let have: Vec<String> = a.tabs.iter().map(|t| t.url.clone()).collect();
         a.save();
         (n.0 + n.1, p.tabs.into_iter().filter(|u| !have.contains(u)).collect::<Vec<_>>())
@@ -420,6 +457,7 @@ fn restore(p: sync::Profile) -> String {
 
 pub fn act(name: &str, n: i32) {
     let (id, view) = with(|a| a.cur().map(|t| (t.id, t.view)).unwrap_or((0, 0)));
+    if matches!(name, "fill" | "import" | "copy-user" | "copy-pass" | "pass-del") { with(|a| a.vault.touch()); }
     match name {
         "tab" => activate(n),
         "tab-close" => close(n),
@@ -471,6 +509,8 @@ pub fn act(name: &str, n: i32) {
             let l = with(|a| { let o = a.cur().and_then(|t| vault::origin(&t.url))?; let v = a.vault.for_origin(&o); if v.is_empty() { return None; } let l = v[a.sig as usize % v.len()].clone(); a.sig += 1; Some(l) });
             if let Some(l) = l { web::run(view, &vault::fill_script(&l)); note(&format!("Wstawiam login {}.", l.user)); }
         },
+        "vault-close" => close_vault("Sejf zamknięty."),
+        "import" if with(|a| a.vault.closed()) => note(CLOSED),
         "import" => if let Some(p) = win::pick_file("Wybierz plik haseł wyeksportowany z Edge", "Plik CSV", "*.csv") {
             let r = std::fs::read(&p).map_err(|_| "Nie można odczytać pliku.").and_then(|mut b| { let mut t = String::from_utf8_lossy(&b).into_owned(); let r = vault::parse_csv(&t); zeroize::Zeroize::zeroize(&mut b); zeroize::Zeroize::zeroize(&mut t); r });
             match r {
@@ -490,7 +530,7 @@ pub fn act(name: &str, n: i32) {
         "dl-stop" => if let Some(o) = with(|a| a.downloads.iter().find(|d| d.id == n).map(|d| d.op)) { web::tell(o, "dl-stop"); },
         "g-client" => if let Some(p) = win::pick_file("Wybierz plik klienta OAuth z Google Cloud", "Plik JSON", "*.json") {
             match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|t| sync::read_client(&t)) {
-                Ok((i, s)) => { with(|a| { a.account.client_id = i; a.account.client_secret = s; a.account.save(); }); note("Klient Google zapisany."); }
+                Ok((i, s)) => { with(|a| { a.account.client_id = i; a.account.client_secret = s; a.save_account(); }); note("Klient Google zapisany."); }
                 Err(e) => note(&e),
             }
             show_prefs();
@@ -498,10 +538,11 @@ pub fn act(name: &str, n: i32) {
         "g-link" => {
             let (i, s) = with(|a| (a.account.client_id.clone(), a.account.client_secret.clone()));
             note("Dokończ logowanie w swojej domyślnej przeglądarce.");
-            background(move || sync::link(&sync::Api::default(), &i, &s, |u| win::shell(u, ""), Duration::from_secs(240)), |(r, m)| { with(|a| { a.account.refresh = r; a.account.email = m; a.account.save(); }); "Połączono z Google.".into() });
+            background(move || sync::link(&sync::Api::default(), &i, &s, |u| win::shell(u, ""), Duration::from_secs(240)), |(r, m)| { with(|a| { a.account.refresh = r; a.account.email = m; a.save_account(); }); "Połączono z Google.".into() });
         }
-        "g-unlink" => { with(|a| { a.account.refresh.clear(); a.account.email.clear(); a.account.save(); }); show_prefs(); note("Odłączono. Kopia na Dysku Google została."); }
+        "g-unlink" => { with(|a| { a.account.refresh.clear(); a.account.email.clear(); a.save_account(); }); show_prefs(); note("Odłączono. Kopia na Dysku Google została."); }
         "g-push" => push(),
+        "g-pull" if with(|a| a.vault.closed()) => note(CLOSED),
         "g-pull" => { let c = with(|a| a.account.clone()); background(move || sync::pull(&sync::Api::default(), &c), restore); }
         _ => {}
     }
@@ -517,6 +558,8 @@ fn tick() {
         p.push(std::process::id());
         u.set_memory(format!("{} MB", win::memory(&p)).into());
     }
+    remember_view();
+    if with(|a| a.vault.idle()) { close_vault("Sejf zamknął się po 5 minutach bez używania."); }
     let idle = with(|a| {
         if a.dirty { a.save(); }
         let Some(s) = a.set.sleep_secs() else { return vec![] };
@@ -526,7 +569,7 @@ fn tick() {
     });
     if !idle.is_empty() { refresh(); }
     for v in idle { web::tell(v, "destroy"); }
-    if with(|a| !a.busy && !a.account.refresh.is_empty() && a.sig != a.synced && now() - a.account.last > 600) { push(); }
+    if with(|a| !a.busy && !a.vault.closed() && !a.account.refresh.is_empty() && a.sig != a.synced && now() - a.account.last > 600) { push(); }
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -543,11 +586,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     u.on_typed(|s| { let h = with(|a| a.hints(&s)); if let Some(u) = ui() { u.set_hints(list(h)); } });
     u.on_layout(layout);
     u.on_set_pref(|k, v| pref(&k, v));
-    u.on_filter_passwords(|s| { with(|a| a.find_pass = s.into()); show_passwords(); });
+    u.on_open_vault(|p| open_vault(&p));
+    u.on_set_pin(|p| set_pin(&p));
+    u.on_filter_passwords(|s| { with(|a| { a.vault.touch(); a.find_pass = s.into(); }); show_passwords(); });
     u.on_filter_marks(|s| { with(|a| a.find_mark = s.into()); show_marks(); });
     u.on_filter_history(|s| { with(|a| a.find_hist = s.into()); show_history(); });
     u.on_add_password(|n, p| { let ok = with(|a| { let Some(o) = a.cur().and_then(|t| vault::origin(&t.url)) else { return false }; a.vault.merge(vec![vault::Login { origin: o, user: n.into(), pass: p.into() }]); a.sig += 1; a.vault.save() }); note(if ok { "Zapisano w sejfie." } else { "Nie udało się zapisać." }); show_passwords(); });
-    u.on_create_account(|n, p| { let ok = with(|a| { a.account.nick = n.trim().into(); a.account.pass = p.into(); a.account.save() }); if !ok { with(|a| a.account = sync::Account::load()); } show_prefs(); note(if ok { "Konto Majestic gotowe." } else { "Nie udało się zapisać konta." }); ok });
+    u.on_create_account(|n, p| { if with(|a| a.vault.closed()) { note(CLOSED); return false; } let ok = with(|a| { a.account.nick = n.trim().into(); a.account.pass = p.into(); a.save_account() }); if !ok { with(|a| a.account = sync::Account::load()); } show_prefs(); note(if ok { "Konto Majestic gotowe." } else { "Nie udało się zapisać konta." }); ok });
     u.on_key(|k, c, s, al| {
         let k = match k.chars().next() { Some('\t') | Some('\u{19}') => "tab".into(), Some('\u{f708}') => "f5".into(), Some('\u{f70e}') => "f11".into(), Some('\u{f702}') => "left".into(), Some('\u{f703}') => "right".into(), _ => k.to_lowercase() };
         match shortcut(&k, c, s, al) { Some((a, n)) => { Timer::single_shot(Duration::ZERO, move || act(a, n)); true } None => false }
@@ -562,6 +607,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     web::stop();
     store::flush();
     Ok(())
+}
+/// Zapisuje wszystko, co potrzebne do wznowienia.
+pub fn remember() {
+    with(|a| a.save());
+    remember_view();
+}
+/// Karta na wierzchu i rozmiar okna. Bez zmian niczego nie zapisuje na dysku.
+fn remember_view() {
+    let max = ui().is_some_and(|u| u.window().is_maximized());
+    with(|a| {
+        // Przed wczytaniem poprzedniej sesji nie ma czego pamiętać.
+        if a.tabs.is_empty() { return; }
+        // Numer wśród zapisanych kart, czyli bez prywatnych i pustych.
+        let active = a.tabs.iter().filter(|t| !t.private && !t.url.is_empty()).position(|t| t.id == a.active);
+        wake::save(wake::Last { active, max });
+    });
 }
 /// Adresy z drugiego uruchomienia programu.
 pub fn outside(urls: &[String]) {
@@ -578,9 +639,15 @@ fn start() {
     win::dark_menus();
     layout();
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let old: Vec<String> = if with(|a| a.set.restore) { store::load("karty.json").unwrap_or_default() } else { vec![] };
-    for t in &old { new_tab(t, false, false); }
-    outside(&args);
+    let last = wake::last();
+    let old: Vec<String> = if last.is_some() || with(|a| a.set.restore) { store::load("karty.json").unwrap_or_default() } else { vec![] };
+    let ids: Vec<i32> = old.iter().map(|t| new_tab(t, false, false)).collect();
+    if last.as_ref().is_some_and(|l| l.max) { u.window().set_maximized(true); Timer::single_shot(Duration::from_millis(50), layout); }
+    match last.and_then(|l| ids.get(l.active?).copied()) {
+        Some(id) => activate(id),
+        None => outside(&args),
+    }
+    wake::watch();
     if with(|a| a.set.ads) { start_ads(false); }
     // Silnik wstaje w tle chwilę po oknie, więc pierwsza strona na niego nie czeka.
     Timer::single_shot(Duration::from_millis(400), web::warm);

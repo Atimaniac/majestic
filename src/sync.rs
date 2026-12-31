@@ -1,13 +1,13 @@
 //! Konto Majestic: kopia profilu zaszyfrowana hasłem użytkownika, trzymana w ukrytym folderze aplikacji na jego Dysku Google.
-use crate::{store::*, vault::{self, Login}};
+use crate::{cipher::random, store::*, vault::{self, Login}};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::{Aead, Payload}};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io::{Read, Write}, net::TcpListener, time::{Duration, Instant}};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
+pub use crate::cipher::{Key, open, seal};
 type Res<T> = Result<T, String>;
 const MAGIC: &[u8; 6] = b"MJST1\0";
 const FILE: &str = "majestic-profil.bin";
@@ -48,35 +48,26 @@ pub struct Profile {
     pub logins: Vec<Login>,
 }
 
-fn random<const N: usize>() -> [u8; N] { let mut b = [0; N]; getrandom::fill(&mut b).expect("losowość systemu"); b }
-
-fn cipher(pass: &str, salt: &[u8]) -> Res<XChaCha20Poly1305> {
-    let mut k = [0u8; 32];
+/// Klucz z hasła: Argon2id, 64 MB pamięci na każdą próbę.
+pub fn derive(pass: &str, salt: &[u8]) -> Res<Key> {
+    let mut k = Key::default();
     let p = Params::new(64 * 1024, 3, 1, Some(32)).map_err(|e| e.to_string())?;
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, p).hash_password_into(pass.as_bytes(), salt, &mut k).map_err(|e| e.to_string())?;
-    let c = XChaCha20Poly1305::new_from_slice(&k).map_err(|e| e.to_string());
-    k.zeroize();
-    c
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, p).hash_password_into(pass.as_bytes(), salt, &mut *k).map_err(|e| e.to_string())?;
+    Ok(k)
 }
 pub fn encrypt(p: &Profile, pass: &str) -> Res<Vec<u8>> {
-    let (salt, nonce) = (random::<16>(), random::<24>());
+    let salt = random::<16>();
     let mut head = MAGIC.to_vec();
     head.extend(salt);
-    let mut j = serde_json::to_vec(p).map_err(|e| e.to_string())?;
-    let ct = cipher(pass, &salt)?.encrypt(&nonce.into(), Payload { msg: &j, aad: &head }).map_err(|_| "Błąd szyfrowania.".to_string());
-    j.zeroize();
-    head.extend(nonce);
-    head.extend(ct?);
+    let j = Zeroizing::new(serde_json::to_vec(p).map_err(|e| e.to_string())?);
+    let b = seal(&derive(pass, &salt)?, &j, &head).ok_or("Błąd szyfrowania.")?;
+    head.extend(b);
     Ok(head)
 }
 pub fn decrypt(b: &[u8], pass: &str) -> Res<Profile> {
     if b.len() < 46 + 16 || &b[..6] != MAGIC { return Err("To nie jest kopia Majestic.".into()); }
-    let nonce: [u8; 24] = b[22..46].try_into().map_err(|_| "Uszkodzona kopia.")?;
-    let mut j = cipher(pass, &b[6..22])?.decrypt(&nonce.into(), Payload { msg: &b[46..], aad: &b[..22] })
-        .map_err(|_| "Nie da się otworzyć kopii: inne hasło profilu albo uszkodzony plik.".to_string())?;
-    let r = serde_json::from_slice(&j).map_err(|e| e.to_string());
-    j.zeroize();
-    r
+    let j = open(&derive(pass, &b[6..22])?, &b[22..], &b[..22]).map(Zeroizing::new).ok_or("Nie da się otworzyć kopii: inne hasło profilu albo uszkodzony plik.")?;
+    serde_json::from_slice(&j).map_err(|e| e.to_string())
 }
 
 /// Adresy Google; w testach podstawiany jest lokalny serwer.

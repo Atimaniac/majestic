@@ -15,6 +15,7 @@ pub fn frame(h: HWND) {
         let on = 1i32;
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);
         let _ = SetWindowSubclass(h, Some(proc), 1, 0);
+        let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(h, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION);
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
@@ -52,6 +53,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: usize, 
                 let _ = slint::invoke_from_event_loop(move || crate::app::outside(&urls));
                 return LRESULT(1);
             }
+            // Win+L i przełączenie użytkownika.
+            WM_WTSSESSION_CHANGE if w.0 as u32 == WTS_SESSION_LOCK => { let _ = slint::invoke_from_event_loop(|| crate::app::close_vault("Sejf zamknął się razem z ekranem.")); }
             WM_NCDESTROY => { let _ = RemoveWindowSubclass(h, Some(proc), 1); }
             _ => {}
         }

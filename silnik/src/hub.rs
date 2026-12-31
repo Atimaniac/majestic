@@ -1,7 +1,7 @@
 //! Uruchomienie Huba i rura, którą Windows przekazuje uchwyty między procesami.
 use libipc_rust::{Attachment, Decoder, Encoder, cpp_connection::RawAttachment, transport::Transport, transport_windows::{BlockingChannel, DescriptorKind, OwnedDescriptor}};
-use std::{io, os::windows::{io::{FromRawHandle, OwnedHandle}, process::CommandExt}, path::Path, process::{Command, Stdio}, sync::OnceLock};
-use windows::{Win32::{Foundation::*, Security::{Authorization::*, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES}, Storage::FileSystem::*, System::{Pipes::*, Threading::*}}, core::{HSTRING, w}};
+use std::{io, os::windows::{io::{AsRawHandle, FromRawHandle, OwnedHandle}}, path::Path, sync::OnceLock};
+use windows::{Win32::{Foundation::*, Security::{Authorization::*, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES}, Storage::FileSystem::*, System::{Console::*, Pipes::*, Threading::*}}, core::{HSTRING, w}};
 
 /// Dwa końce jednej rury. Otworzyć ją może tylko użytkownik, który ją utworzył.
 fn duplex_pipe() -> windows::core::Result<(HANDLE, HANDLE)> {
@@ -33,14 +33,34 @@ unsafe fn open_pipe(sa: &SECURITY_ATTRIBUTES) -> windows::core::Result<(HANDLE, 
 }
 fn own(h: HANDLE) -> OwnedDescriptor { OwnedDescriptor::from_overlapped_handle(unsafe { OwnedHandle::from_raw_handle(h.0) }) }
 
+/// Rura, z której Hub odczyta klucz baz profilu. Mieści się w niej cały, więc zapis nie czeka na czytającego.
+fn key_pipe(key: &[u8; 32]) -> io::Result<HANDLE> {
+    let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
+    unsafe {
+        CreatePipe(&mut r, &mut w, None, 64)?;
+        let sent = WriteFile(w, Some(key), None, None);
+        let _ = CloseHandle(w);
+        sent.and_then(|_| SetHandleInformation(r, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)).inspect_err(|_| { let _ = CloseHandle(r); })?;
+    }
+    Ok(r)
+}
 /// Uruchamia Hub obok łącznika i zwraca połączenie z nim.
-pub fn spawn(dir: &Path, args: &[String]) -> io::Result<Transport> {
+pub fn spawn(dir: &Path, args: &[String], key: Option<&[u8; 32]>) -> io::Result<Transport> {
     let ((ours, theirs), (broker, their_broker)) = (duplex_pipe()?, duplex_pipe()?);
     for h in [theirs, their_broker] { unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?; } }
-    let child = Command::new(dir.join("ladybird-hub.exe")).args(args)
-        .env("INHERITED_HANDLES", format!("ipc:overlapped:{};ui-handle-broker:overlapped:{}", theirs.0 as usize, their_broker.0 as usize))
-        .stdin(Stdio::null()).stdout(Stdio::null()).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
-    for h in [theirs, their_broker] { unsafe { let _ = CloseHandle(h); } }
+    let key = key.map(key_pipe).transpose()?;
+    let mut me = HANDLE::default();
+    unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &mut me, PROCESS_DUP_HANDLE.0, true, DUPLICATE_HANDLE_OPTIONS(0))?; }
+    let key_entry = key.map_or(String::new(), |k| format!(";majestic-key:handle:{}", k.0 as usize));
+    // Połączenie do podpisów sesji, które otworzył Majestic. Łącznik tylko je oddaje.
+    let signer = std::env::var("MAJESTIC_PODPIS").ok().and_then(|h| h.parse::<usize>().ok()).filter(|h| *h != 0).map(|h| HANDLE(h as *mut _));
+    let signer_entry = signer.map_or(String::new(), |h| format!(";majestic-podpis:handle:{}", h.0 as usize));
+    let entries = format!("ipc:overlapped:{};ui-handle-broker:overlapped:{};majestic-ui:handle:{}{key_entry}{signer_entry}", theirs.0 as usize, their_broker.0 as usize, me.0 as usize);
+    let nul = std::fs::File::options().read(true).write(true).open("NUL")?;
+    let log = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.unwrap_or_default();
+    let nul_h = HANDLE(nul.as_raw_handle());
+    let child = crate::shield::spawn(&dir.join("ladybird-hub.exe"), args, &[("INHERITED_HANDLES", entries.into())], [nul_h, nul_h, if log.is_invalid() { nul_h } else { log }], CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    for h in [Some(theirs), Some(their_broker), Some(me), key, signer].into_iter().flatten() { unsafe { let _ = CloseHandle(h); } }
     child?;
     if BROKER.set(BlockingChannel::new(own(broker))?).is_err() { return Err(io::Error::other("Hub już działa")); }
     Transport::new(own(ours))

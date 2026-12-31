@@ -1,3 +1,1518 @@
+diff --git a/Libraries/LibCore/Process.h b/Libraries/LibCore/Process.h
+index 6376b286..317dd720 100644
+--- a/Libraries/LibCore/Process.h
++++ b/Libraries/LibCore/Process.h
+@@ -178,6 +178,11 @@ public:
+ 
+     static ErrorOr<Process> spawn(ProcessSpawnOptions const& options);
+ 
++#if defined(AK_OS_WINDOWS)
++    // Majestic: zamyka wątki tego procesu, także przyszłe, tak samo jak zamknięty jest sam proces.
++    static void protect_threads();
++#endif
++
+     static ErrorOr<Process> spawn(StringView path, ReadonlySpan<ByteString> arguments);
+     static ErrorOr<Process> spawn(StringView path, ReadonlySpan<StringView> arguments);
+ 
+diff --git a/Libraries/LibCore/ProcessWindows.cpp b/Libraries/LibCore/ProcessWindows.cpp
+index 8b797341..ec3bb6ae 100644
+--- a/Libraries/LibCore/ProcessWindows.cpp
++++ b/Libraries/LibCore/ProcessWindows.cpp
+@@ -17,8 +17,10 @@
+ #include <AK/Utf16View.h>
+ #include <AK/Vector.h>
+ #include <AK/Windows.h>
++#include <AK/Atomic.h>
+ #include <LibCore/Process.h>
+ #include <LibCore/System.h>
++#include <sddl.h>
+ 
+ namespace Core {
+ 
+@@ -26,6 +28,50 @@ Process::Process(Process&& other) = default;
+ Process& Process::operator=(Process&& other) = default;
+ Process::~Process() = default;
+ 
++// Majestic: inne programy tego użytkownika mogą proces zakończyć i zapytać o jego stan, ale nie czytać jego pamięci.
++static SECURITY_ATTRIBUTES* process_security_attributes()
++{
++    static auto* s_attributes = []() -> SECURITY_ATTRIBUTES* {
++        HANDLE token = nullptr;
++        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
++            return nullptr;
++        alignas(TOKEN_USER) u8 user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
++        DWORD size = 0;
++        auto has_user = GetTokenInformation(token, TokenUser, user, sizeof(user), &size);
++        CloseHandle(token);
++        LPSTR sid = nullptr;
++        if (!has_user || !ConvertSidToStringSidA(reinterpret_cast<TOKEN_USER*>(user)->User.Sid, &sid))
++            return nullptr;
++        // OW odbiera właścicielowi prawo zmiany tej listy.
++        auto text = ByteString::formatted("D:P(A;;0x101001;;;OW)(A;;0x101001;;;{})(A;;0x1fffff;;;SY)(A;;0x1fffff;;;BA)", sid);
++        LocalFree(sid);
++        static SECURITY_ATTRIBUTES s_storage { sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE };
++        if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(text.characters(), SDDL_REVISION_1, &s_storage.lpSecurityDescriptor, nullptr))
++            return nullptr;
++        return &s_storage;
++    }();
++    return s_attributes;
++}
++
++// Majestic: wątek ma własną listę praw, a kto nim steruje, steruje programem. Każdy nowy dostaje więc listę praw procesu.
++alignas(SECURITY_DESCRIPTOR) static u8 s_descriptor_storage[1024];
++static Atomic<bool> s_protects_threads { false };
++
++static void NTAPI thread_did_start(void*, DWORD reason, void*)
++{
++    if (reason == DLL_THREAD_ATTACH && s_protects_threads.load(AK::MemoryOrder::memory_order_acquire))
++        SetKernelObjectSecurity(GetCurrentThread(), DACL_SECURITY_INFORMATION, s_descriptor_storage);
++}
++
++void Process::protect_threads()
++{
++    DWORD size = 0;
++    if (!GetKernelObjectSecurity(GetCurrentProcess(), DACL_SECURITY_INFORMATION, s_descriptor_storage, sizeof(s_descriptor_storage), &size))
++        return;
++    s_protects_threads.store(true, AK::MemoryOrder::memory_order_release);
++    SetKernelObjectSecurity(GetCurrentThread(), DACL_SECURITY_INFORMATION, s_descriptor_storage);
++}
++
+ static ErrorOr<HANDLE> duplicate_inheritable_handle(HANDLE handle)
+ {
+     HANDLE duplicate = nullptr;
+@@ -319,8 +365,8 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
+             static_cast<HANDLE>(sandbox_attributes.primary_token),
+             NULL,
+             command_line.data(),
+-            NULL, // process security attributes
+-            NULL, // primary thread security attributes
++            process_security_attributes(),
++            process_security_attributes(), // primary thread security attributes
+             !inherited_handles.is_empty(),
+             creation_flags,
+             environment_block,
+@@ -331,8 +377,8 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
+         result = CreateProcessW(
+             NULL,
+             command_line.data(),
+-            NULL, // process security attributes
+-            NULL, // primary thread security attributes
++            process_security_attributes(),
++            process_security_attributes(), // primary thread security attributes
+             !inherited_handles.is_empty(),
+             creation_flags,
+             environment_block,
+@@ -483,3 +529,9 @@ ErrorOr<int> Process::wait_for_termination() const
+ }
+ 
+ }
++
++#pragma comment(linker, "/INCLUDE:_tls_used")
++#pragma comment(linker, "/INCLUDE:majestic_thread_did_start")
++#pragma const_seg(".CRT$XLM")
++extern "C" PIMAGE_TLS_CALLBACK const majestic_thread_did_start = Core::thread_did_start;
++#pragma const_seg()
+diff --git a/Libraries/LibDatabase/CMakeLists.txt b/Libraries/LibDatabase/CMakeLists.txt
+index b5a70cb9..1f301d06 100644
+--- a/Libraries/LibDatabase/CMakeLists.txt
++++ b/Libraries/LibDatabase/CMakeLists.txt
+@@ -2,6 +2,10 @@ set(SOURCES
+     Database.cpp
+ )
+ 
++if (WIN32)
++    list(APPEND SOURCES EncryptionWindows.cpp)
++endif()
++
+ ladybird_lib(LibDatabase database EXPLICIT_SYMBOL_EXPORT)
+ target_link_libraries(LibDatabase PRIVATE LibCore)
+ 
+diff --git a/Libraries/LibDatabase/Database.cpp b/Libraries/LibDatabase/Database.cpp
+index 1c5d1f0a..c2a63a55 100644
+--- a/Libraries/LibDatabase/Database.cpp
++++ b/Libraries/LibDatabase/Database.cpp
+@@ -11,6 +11,7 @@
+ #include <AK/Utf16String.h>
+ #include <LibCore/Directory.h>
+ #include <LibDatabase/Database.h>
++#include <LibDatabase/Encryption.h>
+ #include <LibDatabase/ResultRow.h>
+ 
+ #include <sqlite3.h>
+@@ -74,6 +75,12 @@ ErrorOr<NonnullRefPtr<Database>> Database::create(ByteString const& directory, S
+     TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+     LexicalPath database_path { ByteString::formatted("{}/{}.db", directory, name) };
+     sqlite3* sql_database { nullptr };
++#if defined(AK_OS_WINDOWS)
++    if (is_encryption_on()) {
++        sql_database = TRY(open_encrypted(database_path.string()));
++        return create(sql_database, options, database_path);
++    }
++#endif
+     SQL_TRY(sqlite3_open(database_path.string().characters(), &sql_database));
+     return create(sql_database, options, database_path);
+ }
+diff --git a/Libraries/LibDatabase/Encryption.h b/Libraries/LibDatabase/Encryption.h
+new file mode 100644
+index 00000000..cfef2760
+--- /dev/null
++++ b/Libraries/LibDatabase/Encryption.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <AK/ByteString.h>
++#include <AK/Error.h>
++#include <AK/Span.h>
++#include <LibDatabase/Forward.h>
++
++struct sqlite3;
++
++namespace Database {
++
++// Majestic: od tej chwili bazy na dysku są szyfrowane tym kluczem (32 bajty), a jawne zostają zaszyfrowane przy otwarciu.
++DATABASE_API void set_encryption_key(ReadonlyBytes);
++bool is_encryption_on();
++ErrorOr<sqlite3*> open_encrypted(ByteString const& path);
++
++}
+diff --git a/Libraries/LibDatabase/EncryptionWindows.cpp b/Libraries/LibDatabase/EncryptionWindows.cpp
+new file mode 100644
+index 00000000..381a754f
+--- /dev/null
++++ b/Libraries/LibDatabase/EncryptionWindows.cpp
+@@ -0,0 +1,172 @@
++/*
++ * Majestic: szyfrowanie baz profilu (AES-256 z HMAC-SHA512, format SQLCipher 4). Potrzebuje sqlite3.dll zbudowanego
++ * z SQLite3 Multiple Ciphers, które ma te same funkcje co zwykły SQLite.
++ */
++
++#include <AK/ByteBuffer.h>
++#include <AK/ScopeGuard.h>
++#include <AK/Time.h>
++#include <AK/Vector.h>
++#include <AK/Windows.h>
++#include <LibDatabase/Encryption.h>
++#include <sqlite3.h>
++
++namespace Database {
++
++static ByteString s_key;
++
++void set_encryption_key(ReadonlyBytes key)
++{
++    StringBuilder builder;
++    for (auto byte : key)
++        builder.appendff("{:02x}", byte);
++    s_key = builder.to_byte_string();
++}
++
++bool is_encryption_on() { return !s_key.is_empty(); }
++
++static ErrorOr<Vector<wchar_t>> wide(ByteString const& path)
++{
++    auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.characters(), -1, nullptr, 0);
++    if (length <= 0)
++        return Error::from_windows_error();
++    Vector<wchar_t> result;
++    result.resize(length);
++    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.characters(), -1, result.data(), length);
++    return result;
++}
++
++static Error failure(int code) { return Error::from_string_view({ sqlite3_errstr(code), __builtin_strlen(sqlite3_errstr(code)) }); }
++
++static ErrorOr<void> execute(sqlite3* database, ByteString const& sql)
++{
++    if (auto code = sqlite3_exec(database, sql.characters(), nullptr, nullptr, nullptr); code != SQLITE_OK)
++        return failure(code);
++    return {};
++}
++
++static ErrorOr<sqlite3*> open(ByteString const& path)
++{
++    sqlite3* database { nullptr };
++    if (auto code = sqlite3_open(path.characters(), &database); code != SQLITE_OK) {
++        sqlite3_close(database);
++        return failure(code);
++    }
++    return database;
++}
++
++// Zwykły SQLite pomija nieznane polecenia, więc bez tego sprawdzenia baza po cichu zostałaby jawna.
++static ErrorOr<void> choose_cipher(sqlite3* database)
++{
++    TRY(execute(database, "PRAGMA cipher='sqlcipher';PRAGMA legacy=4;"sv));
++    bool active = false;
++    auto code = sqlite3_exec(
++        database, "PRAGMA cipher;", [](void* active, int count, char** values, char**) {
++            *static_cast<bool*>(active) = count == 1 && values[0] && StringView { values[0], __builtin_strlen(values[0]) } == "sqlcipher"sv;
++            return 0;
++        },
++        &active, nullptr);
++    if (code != SQLITE_OK)
++        return failure(code);
++    if (!active)
++        return Error::from_string_literal("Majestic: ta biblioteka SQLite nie umie szyfrować");
++    return {};
++}
++
++// Kod SQLite albo SQLITE_OK, gdy klucz pasuje.
++static ErrorOr<int> unlock(sqlite3* database)
++{
++    TRY(choose_cipher(database));
++    if (auto code = sqlite3_exec(database, ByteString::formatted("PRAGMA key='raw:hex:{}';", s_key).characters(), nullptr, nullptr, nullptr); code != SQLITE_OK)
++        return code;
++    sqlite3_busy_timeout(database, 3000);
++    return sqlite3_exec(database, "SELECT count(*) FROM sqlite_schema;", nullptr, nullptr, nullptr);
++}
++
++static bool is_plain(Vector<wchar_t> const& path)
++{
++    auto file = CreateFileW(path.data(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
++    if (file == INVALID_HANDLE_VALUE)
++        return false;
++    ScopeGuard close = [&] { CloseHandle(file); };
++    char header[16] {};
++    DWORD count = 0;
++    return ReadFile(file, header, sizeof(header), &count, nullptr) && count == sizeof(header) && __builtin_memcmp(header, "SQLite format 3", 16) == 0;
++}
++
++// Szyfruje kopię i podmienia nią bazę dopiero po sprawdzeniu, więc przerwana praca niczego nie psuje.
++static ErrorOr<void> encrypt_existing(ByteString const& path)
++{
++    auto copy = ByteString::formatted("{}.szyfr", path);
++    auto from = TRY(wide(path));
++    auto to = TRY(wide(copy));
++    auto journal = TRY(wide(ByteString::formatted("{}-journal", copy)));
++    DeleteFileW(to.data());
++    DeleteFileW(journal.data());
++    {
++        auto* database = TRY(open(path));
++        ScopeGuard close = [&] { sqlite3_close(database); };
++        TRY(execute(database, "PRAGMA wal_checkpoint(TRUNCATE);PRAGMA journal_mode=DELETE;"sv));
++    }
++    if (!CopyFileW(from.data(), to.data(), TRUE))
++        return Error::from_windows_error();
++    ArmedScopeGuard remove_copy = [&] { DeleteFileW(to.data()); };
++    {
++        auto* database = TRY(open(copy));
++        ScopeGuard close = [&] { sqlite3_close(database); };
++        TRY(choose_cipher(database));
++        TRY(execute(database, ByteString::formatted("PRAGMA rekey='raw:hex:{}';", s_key)));
++    }
++    {
++        auto* database = TRY(open(copy));
++        ScopeGuard close = [&] { sqlite3_close(database); };
++        if (auto code = TRY(unlock(database)); code != SQLITE_OK)
++            return failure(code);
++        bool intact = false;
++        sqlite3_exec(
++            database, "PRAGMA integrity_check(1);", [](void* intact, int count, char** values, char**) {
++                *static_cast<bool*>(intact) = count == 1 && values[0] && __builtin_strcmp(values[0], "ok") == 0;
++                return 0;
++            },
++            &intact, nullptr);
++        if (!intact)
++            return Error::from_string_literal("Majestic: zaszyfrowana kopia bazy jest uszkodzona");
++    }
++    if (is_plain(to))
++        return Error::from_string_literal("Majestic: baza się nie zaszyfrowała");
++    if (!MoveFileExW(to.data(), from.data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
++        return Error::from_windows_error();
++    remove_copy.disarm();
++    return {};
++}
++
++ErrorOr<sqlite3*> open_encrypted(ByteString const& path)
++{
++    auto file = TRY(wide(path));
++    if (is_plain(file))
++        TRY(encrypt_existing(path));
++
++    auto* database = TRY(open(path));
++    ArmedScopeGuard close = [&] { sqlite3_close(database); };
++    auto code = TRY(unlock(database));
++    if (code == SQLITE_NOTADB) {
++        // Bazy zaszyfrowanej innym kluczem (inny komputer albo wyczyszczony TPM) nikt już tu nie otworzy. Zostaje obok.
++        sqlite3_close(database);
++        database = nullptr;
++        auto aside = ByteString::formatted("{}.inny-klucz-{}", path, UnixDateTime::now().seconds_since_epoch());
++        if (!MoveFileExW(file.data(), TRY(wide(aside)).data(), MOVEFILE_WRITE_THROUGH))
++            return Error::from_windows_error();
++        for (auto suffix : { "-wal"sv, "-journal"sv })
++            MoveFileExW(TRY(wide(ByteString::formatted("{}{}", path, suffix))).data(), TRY(wide(ByteString::formatted("{}{}", aside, suffix))).data(), MOVEFILE_WRITE_THROUGH);
++        DeleteFileW(TRY(wide(ByteString::formatted("{}-shm", path))).data());
++        warnln("Majestic: baza {} ma inny klucz, zaczynam nową", path);
++        database = TRY(open(path));
++        code = TRY(unlock(database));
++    }
++    if (code != SQLITE_OK)
++        return failure(code);
++    close.disarm();
++    return database;
++}
++
++}
+diff --git a/Libraries/LibMain/Main.cpp b/Libraries/LibMain/Main.cpp
+index 4c5f0d23..d0fe60c7 100644
+--- a/Libraries/LibMain/Main.cpp
++++ b/Libraries/LibMain/Main.cpp
+@@ -10,6 +10,7 @@
+ #include <AK/StringView.h>
+ #include <AK/Vector.h>
+ #include <LibCore/System.h>
++#include <LibCore/Process.h>
+ #include <LibMain/Main.h>
+ #include <string.h>
+ #include <time.h>
+@@ -36,6 +37,7 @@ NO_STACK_PROTECTOR int main(int argc, char** argv)
+ 
+ #if defined(AK_OS_WINDOWS)
+     windows_init();
++    Core::Process::protect_threads();
+ #else
+     // Raise the open file limit well above the platform default. Each decoded image is backed by its own shared-memory
+     // file descriptor — so a document with thousands of images (or many open tabs) otherwise exhausts the descriptor
+diff --git a/Libraries/LibRequests/RequestControlClient.cpp b/Libraries/LibRequests/RequestControlClient.cpp
+index 2b41862b..21e0f144 100644
+--- a/Libraries/LibRequests/RequestControlClient.cpp
++++ b/Libraries/LibRequests/RequestControlClient.cpp
+@@ -74,6 +74,23 @@ void RequestControlClient::client_disconnected(int client_id)
+ }
+ 
+ void RequestControlClient::retrieve_http_cookie(int client_id, u64 request_id, RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id)
++{
++    if (!on_prepare_http_cookie)
++        return answer_http_cookie_request(client_id, request_id, request_type, cookie_request_id, url, partition_context, same_site_context, wants_authorization, authentication_entry_id);
++
++    on_prepare_http_cookie(client_id, url, partition_context, same_site_context, [weak_this = make_weak_ptr<RequestControlClient>(), client_id, request_id, request_type, cookie_request_id, url, partition_context, same_site_context, wants_authorization, authentication_entry_id] {
++        if (auto self = weak_this.strong_ref())
++            self->answer_http_cookie_request(client_id, request_id, request_type, cookie_request_id, url, partition_context, same_site_context, wants_authorization, authentication_entry_id);
++    });
++}
++
++void RequestControlClient::device_bound_session_headers(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, Vector<ByteString> registrations, Vector<ByteString> challenges)
++{
++    if (on_device_bound_session_headers)
++        on_device_bound_session_headers(client_id, url, partition_context, registrations, challenges);
++}
++
++void RequestControlClient::answer_http_cookie_request(int client_id, u64 request_id, RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id)
+ {
+     String cookie;
+ 
+diff --git a/Libraries/LibRequests/RequestControlClient.h b/Libraries/LibRequests/RequestControlClient.h
+index 76ec626a..e5e95e22 100644
+--- a/Libraries/LibRequests/RequestControlClient.h
++++ b/Libraries/LibRequests/RequestControlClient.h
+@@ -54,6 +54,9 @@ public:
+     Function<void(ByteString const& host, u16 port, ByteString const& fingerprint, CertificateError, ByteString const& details)> on_rejected_certificate;
+     Function<void(int client_id)> on_client_disconnected;
+     Function<String(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext)> on_retrieve_http_cookie;
++    // Runs the function once the cookies for the request may be retrieved.
++    Function<void(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext, Function<void()> on_ready)> on_prepare_http_cookie;
++    Function<void(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, Vector<ByteString> const& registrations, Vector<ByteString> const& challenges)> on_device_bound_session_headers;
+     Function<bool(int client_id, String const& host)> on_look_up_known_hsts_host;
+     Function<Optional<Authorization>(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, Optional<u64> entry_id)> on_retrieve_authorization;
+     Function<Optional<u64>(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, ByteString const& realm)> on_look_up_authentication_entry;
+@@ -101,6 +104,8 @@ private:
+     virtual void network_usage(Vector<NetworkUsage> usage, u64 interval_microseconds) override;
+     virtual void rejected_certificate(ByteString host, u16 port, ByteString fingerprint, CertificateError, ByteString details) override;
+     virtual void client_disconnected(int client_id) override;
++    virtual void device_bound_session_headers(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, Vector<ByteString> registrations, Vector<ByteString> challenges) override;
++    void answer_http_cookie_request(int client_id, u64 request_id, RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id);
+     virtual void retrieve_http_cookie(int client_id, u64 request_id, RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id) override;
+     virtual void look_up_known_hsts_host(int client_id, u64 lookup_id, String host) override;
+     virtual void look_up_authentication_entry(int client_id, u64 lookup_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) override;
+diff --git a/Libraries/LibWebView/Application.cpp b/Libraries/LibWebView/Application.cpp
+index 93ec875d..4211570c 100644
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -61,6 +61,7 @@
+ #include <LibWebView/CompositorClient.h>
+ #include <LibWebView/CompositorPresentationClient.h>
+ #include <LibWebView/CookieJar.h>
++#include <LibWebView/DeviceBoundSessions.h>
+ #include <LibWebView/CrashReport.h>
+ #include <LibWebView/CrashReportOutbox.h>
+ #include <LibWebView/CrashReportStore.h>
+@@ -3070,6 +3071,7 @@ ErrorOr<void> Application::launch_services()
+             else if (m_settings->restore_previous_session())
+                 previous_session_cookies = CookieJar::PreviousSessionCookies::Restore;
+             m_default_session->cookie_jar = TRY(CookieJar::create(database, previous_session_cookies));
++            m_default_session->device_bound_sessions = TRY(DeviceBoundSessions::create(database));
+         } else {
+             m_default_session->cookie_jar = CookieJar::create();
+         }
+@@ -3110,6 +3112,9 @@ ErrorOr<void> Application::launch_services()
+         m_download_store = DownloadStore::create_disabled();
+     }
+ 
++    if (!m_default_session->device_bound_sessions)
++        m_default_session->device_bound_sessions = DeviceBoundSessions::create(IsPrivate::No);
++
+     m_default_session->cookie_jar->set_on_cookie_change([](HTTP::Cookie::Cookie const& cookie, CookieChange change) {
+         ExtensionCookies::cookie_did_change(cookie, change, IsPrivate::No);
+     });
+@@ -3772,6 +3777,19 @@ void Application::configure_request_server_control_client(Requests::RequestContr
+             session->hsts_store->store_policy(url.host()->get<String>(), *hsts_policy);
+     };
+ 
++    control_client.on_prepare_http_cookie = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context, Function<void()> on_ready) {
++        auto session = session_of_client(client_id);
++        if (!session || !session->device_bound_sessions || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
++            return on_ready();
++        session->device_bound_sessions->prepare_cookies(*session->cookie_jar, url, partition_context, same_site_context, move(on_ready));
++    };
++
++    control_client.on_device_bound_session_headers = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, Vector<ByteString> const& registrations, Vector<ByteString> const& challenges) {
++        auto session = session_of_client(client_id);
++        if (session && session->device_bound_sessions && the().request_server_client_may_use_cookies_in(client_id, partition_context))
++            session->device_bound_sessions->did_receive_headers(url, partition_context, registrations, challenges);
++    };
++
+     control_client.on_retrieve_http_cookie = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context) -> String {
+         auto session = session_of_client(client_id);
+         if (!session)
+@@ -4353,6 +4371,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
+ 
+     if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {
+         m_default_session->cookie_jar->expire_cookies_accessed_since(options.since);
++        m_default_session->device_bound_sessions->remove_sessions_used_since(options.since);
+         m_default_session->storage_jar->remove_items_accessed_since(options.since);
+         m_default_session->hsts_store->remove_policies_observed_since(options.since);
+         m_default_session->authentication_store.remove_entries_created_since(options.since);
+@@ -4363,6 +4382,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
+ 
+         if (auto private_session = m_private_session.strong_ref()) {
+             private_session->cookie_jar->expire_cookies_accessed_since(options.since);
++            private_session->device_bound_sessions->remove_sessions_used_since(options.since);
+             private_session->storage_jar->remove_items_accessed_since(options.since);
+             private_session->hsts_store->remove_policies_observed_since(options.since);
+             private_session->authentication_store.remove_entries_created_since(options.since);
+diff --git a/Libraries/LibWebView/BrowsingSession.cpp b/Libraries/LibWebView/BrowsingSession.cpp
+index 0f6dec7c..7ae553ca 100644
+--- a/Libraries/LibWebView/BrowsingSession.cpp
++++ b/Libraries/LibWebView/BrowsingSession.cpp
+@@ -9,6 +9,7 @@
+ #include <LibWebView/BlobURLStore.h>
+ #include <LibWebView/BrowsingSession.h>
+ #include <LibWebView/CookieJar.h>
++#include <LibWebView/DeviceBoundSessions.h>
+ #include <LibWebView/ExtensionDownloads.h>
+ #include <LibWebView/FetchController.h>
+ #include <LibWebView/FileSystemStore.h>
+@@ -51,6 +52,7 @@ NonnullRefPtr<BrowsingSession> BrowsingSession::create(IsPrivate is_private)
+ 
+     if (is_private == IsPrivate::Yes) {
+         session->cookie_jar = CookieJar::create(IsPrivate::Yes);
++        session->device_bound_sessions = DeviceBoundSessions::create(IsPrivate::Yes);
+         session->storage_jar = StorageJar::create();
+         session->blob_url_store = make<BlobURLStore>();
+         if (auto store = FileSystemStore::create_temporary(); store.is_error())
+diff --git a/Libraries/LibWebView/BrowsingSession.h b/Libraries/LibWebView/BrowsingSession.h
+index b2a05d9b..f4704176 100644
+--- a/Libraries/LibWebView/BrowsingSession.h
++++ b/Libraries/LibWebView/BrowsingSession.h
+@@ -50,6 +50,7 @@ public:
+ 
+     // NB: Null for the ordinary session until Application fills these in during startup.
+     OwnPtr<CookieJar> cookie_jar;
++    OwnPtr<DeviceBoundSessions> device_bound_sessions;
+     OwnPtr<StorageJar> storage_jar;
+     OwnPtr<IndexedDBStore> indexed_db_store;
+     OwnPtr<BlobURLStore> blob_url_store;
+diff --git a/Libraries/LibWebView/CMakeLists.txt b/Libraries/LibWebView/CMakeLists.txt
+index ebd584d3..b2b325a2 100644
+--- a/Libraries/LibWebView/CMakeLists.txt
++++ b/Libraries/LibWebView/CMakeLists.txt
+@@ -67,6 +67,7 @@ set(SOURCES
+     HistoryStore.cpp
+     HostDisplay.cpp
+     HybridSession.cpp
++    DeviceBoundSessions.cpp
+     HSTSStore.cpp
+     ImageDecoderControlClient.cpp
+     ImageDecoderManager.cpp
+diff --git a/Libraries/LibWebView/CookieJar.h b/Libraries/LibWebView/CookieJar.h
+index 3a8a1a8b..0c35a52b 100644
+--- a/Libraries/LibWebView/CookieJar.h
++++ b/Libraries/LibWebView/CookieJar.h
+@@ -12,6 +12,7 @@
+ #include <AK/String.h>
+ #include <AK/StringView.h>
+ #include <AK/Traits.h>
++#include <AK/Weakable.h>
+ #include <LibCore/Timer.h>
+ #include <LibDatabase/Forward.h>
+ #include <LibHTTP/Cookie/Cookie.h>
+@@ -52,7 +53,7 @@ struct CookieChange {
+ 
+ using OnCookieChange = Function<void(HTTP::Cookie::Cookie const&, CookieChange)>;
+ 
+-class WEBVIEW_API CookieJar {
++class WEBVIEW_API CookieJar : public Weakable<CookieJar> {
+ public:
+     AK_ALLOC_WITH_KMALLOC;
+ 
+diff --git a/Libraries/LibWebView/DeviceBoundSessions.cpp b/Libraries/LibWebView/DeviceBoundSessions.cpp
+new file mode 100644
+index 00000000..cde26575
+--- /dev/null
++++ b/Libraries/LibWebView/DeviceBoundSessions.cpp
+@@ -0,0 +1,817 @@
++/*
++ * Copyright (c) 2026-present, the Majestic developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#include <AK/Array.h>
++#include <AK/Base64.h>
++#include <AK/JsonArray.h>
++#include <AK/JsonObject.h>
++#include <AK/JsonValue.h>
++#include <AK/StringBuilder.h>
++#include <LibCore/EventLoop.h>
++#include <LibCore/Timer.h>
++#include <LibDatabase/Database.h>
++#include <LibHTTP/Cookie/ParsedCookie.h>
++#include <LibHTTP/StructuredFields.h>
++#include <LibRequests/Request.h>
++#include <LibRequests/RequestClient.h>
++#include <LibThreading/ThreadPool.h>
++#include <LibURL/Parser.h>
++#include <LibURL/Site.h>
++#include <LibWebCommon/Loader/UserAgent.h>
++#include <LibWebView/Application.h>
++#include <LibWebView/CookieJar.h>
++#include <LibWebView/DeviceBoundSessions.h>
++#include <mutex>
++
++#if defined(AK_OS_WINDOWS)
++#    include <AK/Windows.h>
++#endif
++
++namespace WebView {
++
++using List = HTTP::StructuredFields::List;
++using InnerList = HTTP::StructuredFields::InnerList;
++using Item = HTTP::StructuredFields::Item;
++using Token = HTTP::StructuredFields::Token;
++
++static constexpr auto LIFETIME = HTTP::Cookie::MAXIMUM_COOKIE_AGE;
++static constexpr auto REQUEST_TIMEOUT = AK::Duration::from_seconds(10);
++// Tyle strona czeka z następną próbą po nieudanym odnowieniu, żeby awaria serwera nie zatrzymywała każdego zapytania.
++static constexpr auto PAUSE_AFTER_FAILURE = AK::Duration::from_seconds(60);
++// Serwer, który po odnowieniu dalej nie ustawia ciasteczka, nie może męczyć TPM przy każdym zapytaniu.
++static constexpr auto PAUSE_AFTER_REFRESH = AK::Duration::from_seconds(5);
++static constexpr size_t MAXIMUM_SESSIONS_PER_SITE = 16;
++static constexpr size_t MAXIMUM_BODY_SIZE = 64 * KiB;
++static constexpr u32 MAXIMUM_ATTEMPTS = 3;
++
++// Rozmowa z programem, który trzyma klucze. Te same rodzaje próśb zna src/guard.rs w Majestic.
++enum class SignerRequest : u8 {
++    NewKey = 1,
++    Sign = 2,
++};
++
++struct Signer {
++    std::mutex mutex;
++    Optional<Core::Handle> pipe;
++};
++
++static Signer& signer()
++{
++    static auto* s_signer = new Signer;
++    return *s_signer;
++}
++
++#if defined(AK_OS_WINDOWS)
++static Optional<ByteBuffer> ask_signer(SignerRequest kind, ReadonlyBytes data)
++{
++    auto& [mutex, pipe] = signer();
++    std::lock_guard guard { mutex };
++    if (!pipe.has_value())
++        return {};
++
++    auto read = [&](Bytes bytes) {
++        while (!bytes.is_empty()) {
++            DWORD count = 0;
++            if (!ReadFile(pipe->native(), bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) || count == 0)
++                return false;
++            bytes = bytes.slice(count);
++        }
++        return true;
++    };
++
++    u32 length = static_cast<u32>(data.size() + 1);
++    ByteBuffer message;
++    message.append(&length, sizeof(length));
++    message.append(to_underlying(kind));
++    message.append(data);
++    DWORD written = 0;
++    u8 is_ok = 0;
++    if (!WriteFile(pipe->native(), message.data(), static_cast<DWORD>(message.size()), &written, nullptr) || written != message.size()
++        || !read({ &length, sizeof(length) }) || length == 0 || length > 64 * KiB || !read({ &is_ok, 1 })) {
++        pipe.clear();
++        return {};
++    }
++    auto answer = MUST(ByteBuffer::create_uninitialized(length - 1));
++    if (!read(answer)) {
++        pipe.clear();
++        return {};
++    }
++    if (is_ok != 1)
++        return {};
++    return answer;
++}
++#else
++static Optional<ByteBuffer> ask_signer(SignerRequest, ReadonlyBytes) { return {}; }
++#endif
++
++// TPM liczy dziesiątki milisekund, więc odpowiedź przychodzi z innego wątku.
++static void ask_signer_in_background(SignerRequest kind, ByteBuffer data, Function<void(Optional<ByteBuffer>)> on_answer)
++{
++    Threading::ThreadPool::the().submit([kind, data = move(data), event_loop = Core::EventLoop::current_weak(), on_answer = move(on_answer)] mutable {
++        auto answer = ask_signer(kind, data);
++        event_loop->deferred_invoke([answer = move(answer), on_answer = move(on_answer)] mutable { on_answer(move(answer)); });
++    });
++}
++
++void DeviceBoundSessions::set_signer(Core::Handle pipe)
++{
++    std::lock_guard guard { signer().mutex };
++    signer().pipe = move(pipe);
++}
++
++static bool has_signer()
++{
++    std::lock_guard guard { signer().mutex };
++    return signer().pipe.has_value();
++}
++
++// https://w3c.github.io/webappsec-dbsc/#format-jwt
++static void make_proof(ByteBuffer const& key, ReadonlyBytes public_key, Optional<String> const& challenge, Optional<String> const& authorization, Function<void(Optional<String>)> on_proof)
++{
++    JsonObject header;
++    header.set("alg"sv, "ES256"_string);
++    header.set("typ"sv, "dbsc+jwt"_string);
++    if (!public_key.is_empty()) {
++        JsonObject jwk;
++        jwk.set("crv"sv, "P-256"_string);
++        jwk.set("kty"sv, "EC"_string);
++        jwk.set("x"sv, MUST(encode_base64url(public_key.slice(0, 32), AK::OmitPadding::Yes)));
++        jwk.set("y"sv, MUST(encode_base64url(public_key.slice(32, 32), AK::OmitPadding::Yes)));
++        header.set("jwk"sv, move(jwk));
++    }
++    JsonObject payload;
++    if (challenge.has_value())
++        payload.set("jti"sv, *challenge);
++    if (authorization.has_value())
++        payload.set("authorization"sv, *authorization);
++
++    auto header_json = header.serialized();
++    auto payload_json = payload.serialized();
++    auto text = MUST(String::formatted("{}.{}", MUST(encode_base64url(header_json.bytes(), AK::OmitPadding::Yes)), MUST(encode_base64url(payload_json.bytes(), AK::OmitPadding::Yes))));
++    auto key_length = static_cast<u16>(key.size());
++    ByteBuffer data;
++    data.append(&key_length, sizeof(key_length));
++    data.append(key);
++    data.append(text.bytes());
++    ask_signer_in_background(SignerRequest::Sign, move(data), [text, on_proof = move(on_proof)](auto signature) {
++        if (!signature.has_value() || signature->size() != 64)
++            return on_proof({});
++        on_proof(MUST(String::formatted("{}.{}", text, MUST(encode_base64url(signature->bytes(), AK::OmitPadding::Yes)))));
++    });
++}
++
++static ByteString quoted(StringView string)
++{
++    StringBuilder builder;
++    builder.append('"');
++    for (auto c : string) {
++        if (c == '"' || c == '\\')
++            builder.append('\\');
++        builder.append(c);
++    }
++    builder.append('"');
++    return builder.to_byte_string();
++}
++
++static Optional<String> string_parameter(HTTP::StructuredFields::Parameters const& parameters, StringView name)
++{
++    auto parameter = parameters.get(name);
++    if (!parameter.has_value())
++        return {};
++    auto const* value = parameter->get_pointer<ByteString>();
++    if (!value)
++        return {};
++    auto string = String::from_byte_string(*value);
++    if (string.is_error())
++        return {};
++    return string.release_value();
++}
++
++static String site_of(URL::URL const& url)
++{
++    if (!url.host().has_value())
++        return {};
++    if (auto domain = url.host()->registrable_domain(); domain.has_value())
++        return domain.release_value();
++    return url.host()->serialize();
++}
++
++static bool is_first_party(URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& context)
++{
++    return !context.has_value() || (!context->has_cross_site_ancestor && URL::Site::serialize_for_partitioning(url.origin()) == context->top_level_site);
++}
++
++static URL::URL http_url_of(URL::URL const& url)
++{
++    auto http_url = url;
++    if (url.scheme() == "ws"sv)
++        http_url.set_scheme("http"_string);
++    else if (url.scheme() == "wss"sv)
++        http_url.set_scheme("https"_string);
++    return http_url;
++}
++
++struct DeviceBoundSessions::PersistedStorage {
++    AK_ALLOC_WITH_KMALLOC;
++
++    NonnullRefPtr<Database::Database> database;
++    Database::StatementID insert { 0 };
++    Database::StatementID remove { 0 };
++    Database::StatementID select { 0 };
++};
++
++ErrorOr<NonnullOwnPtr<DeviceBoundSessions>> DeviceBoundSessions::create(Database::Database& database)
++{
++    auto migrations = to_array<Database::Migration>({
++        {
++            .version = 1u,
++            .sql = R"#(
++                CREATE TABLE IF NOT EXISTS DeviceBoundSessions (
++                    site TEXT NOT NULL,
++                    id TEXT NOT NULL,
++                    destination TEXT NOT NULL,
++                    instructions TEXT NOT NULL,
++                    challenge TEXT NOT NULL,
++                    key TEXT NOT NULL,
++                    last_used INTEGER NOT NULL,
++                    PRIMARY KEY(site, id)
++                );
++            )#"sv,
++        },
++    });
++    if (TRY(database.migrate("DeviceBoundSessions"sv, migrations, Database::MigrationMode::Apply)) != Database::MigrationOutcome::Success)
++        return create(IsPrivate::No);
++
++    auto storage = make<PersistedStorage>(NonnullRefPtr { database });
++    storage->insert = TRY(database.prepare_statement("INSERT OR REPLACE INTO DeviceBoundSessions (site, id, destination, instructions, challenge, key, last_used) VALUES (?, ?, ?, ?, ?, ?, ?);"sv));
++    storage->remove = TRY(database.prepare_statement("DELETE FROM DeviceBoundSessions WHERE site = ? AND id = ?;"sv));
++    storage->select = TRY(database.prepare_statement("SELECT destination, instructions, challenge, key, last_used FROM DeviceBoundSessions;"sv));
++    return adopt_own(*new DeviceBoundSessions { move(storage), IsPrivate::No });
++}
++
++NonnullOwnPtr<DeviceBoundSessions> DeviceBoundSessions::create(IsPrivate is_private)
++{
++    return adopt_own(*new DeviceBoundSessions { nullptr, is_private });
++}
++
++DeviceBoundSessions::DeviceBoundSessions(OwnPtr<PersistedStorage> storage, IsPrivate is_private)
++    : m_is_private(is_private)
++    , m_storage(move(storage))
++{
++    if (!m_storage)
++        return;
++
++    auto& database = *m_storage->database;
++    auto oldest = UnixDateTime::now() - LIFETIME;
++    m_storage->database->execute_statement(m_storage->select, [&](auto statement_id) -> ErrorOr<void> {
++        auto destination = URL::Parser::basic_parse(database.template result_column<String>(statement_id, 0));
++        auto instructions = database.template result_column<String>(statement_id, 1);
++        auto challenge = database.template result_column<String>(statement_id, 2);
++        auto key = decode_base64url(database.template result_column<String>(statement_id, 3));
++        auto last_used = database.template result_column<UnixDateTime>(statement_id, 4);
++        if (!destination.has_value() || key.is_error() || last_used < oldest)
++            return {};
++        auto session = parse_instructions(instructions, *destination);
++        if (!session)
++            return {};
++        session->key = key.release_value();
++        session->last_used = last_used;
++        if (!challenge.is_empty())
++            session->challenge = move(challenge);
++        m_sessions.ensure(session->site).append(session.release_nonnull());
++        return {};
++    });
++}
++
++DeviceBoundSessions::~DeviceBoundSessions() = default;
++
++void DeviceBoundSessions::save(Session const& session)
++{
++    if (!m_storage)
++        return;
++    auto result = m_storage->database->try_execute_statement(m_storage->insert, {}, session.site, session.id, session.destination.serialize(), session.instructions, session.challenge.value_or({}), MUST(encode_base64url(session.key)), session.last_used);
++    if (result.is_error())
++        dbgln("Failed to save a device bound session: {}", result.error());
++}
++
++void DeviceBoundSessions::remove(Session& session)
++{
++    if (session.is_removed)
++        return;
++    session.is_removed = true;
++    NonnullRefPtr protector { session };
++    if (auto sessions = m_sessions.get(session.site); sessions.has_value())
++        sessions->remove_first_matching([&](auto const& other) { return other.ptr() == &session; });
++    if (m_storage) {
++        if (auto result = m_storage->database->try_execute_statement(m_storage->remove, {}, session.site, session.id); result.is_error())
++            dbgln("Failed to remove a device bound session: {}", result.error());
++    }
++}
++
++void DeviceBoundSessions::remove_sessions_used_since(UnixDateTime since)
++{
++    Vector<NonnullRefPtr<Session>> removed;
++    for (auto const& [site, sessions] : m_sessions) {
++        for (auto const& session : sessions) {
++            if (session->last_used >= since)
++                removed.append(session);
++        }
++    }
++    for (auto& session : removed)
++        remove(*session);
++}
++
++DeviceBoundSessions::Session* DeviceBoundSessions::find(URL::URL const& url, StringView id)
++{
++    auto sessions = m_sessions.get(site_of(url));
++    if (!sessions.has_value())
++        return nullptr;
++    for (auto const& session : *sessions) {
++        if (session->id == id)
++            return session.ptr();
++    }
++    return nullptr;
++}
++
++// Ciasteczko, jakie powstałoby z atrybutów podanych w opisie sesji.
++static Optional<HTTP::Cookie::Cookie> bound_cookie(DeviceBoundSessions::Session const& session, DeviceBoundSessions::Credential const& credential)
++{
++    auto parsed = HTTP::Cookie::parse_cookie(session.destination, MUST(String::formatted("{}=x; {}", credential.name, credential.attributes)));
++    auto host = HTTP::Cookie::canonicalize_domain(session.destination);
++    if (!parsed.has_value() || !host.has_value())
++        return {};
++
++    HTTP::Cookie::Cookie cookie;
++    cookie.name = parsed->name;
++    cookie.same_site = parsed->same_site_attribute;
++    cookie.secure = parsed->secure_attribute_present;
++    cookie.http_only = parsed->http_only_attribute_present;
++    cookie.host_only = !parsed->domain.has_value() || parsed->domain->is_empty();
++    cookie.domain = cookie.host_only ? host.release_value() : *parsed->domain;
++    cookie.path = parsed->path.has_value() ? *parsed->path : HTTP::Cookie::default_path(session.destination);
++    return cookie;
++}
++
++// https://w3c.github.io/webappsec-dbsc/#algo-domain-pattern-matches
++bool DeviceBoundSessions::host_matches_pattern(URL::URL const& url, StringView pattern)
++{
++    if (pattern == "*"sv)
++        return true;
++    if (!url.host().has_value())
++        return false;
++    auto host = url.host()->serialize();
++    if (pattern.starts_with('*') && url.host()->is_domain())
++        return pattern.starts_with("*."sv) && host.bytes_as_string_view().ends_with(pattern.substring_view(1));
++    return host == pattern;
++}
++
++// https://w3c.github.io/webappsec-dbsc/#algo-url-in-scope
++bool DeviceBoundSessions::is_in_scope(Session const& session, URL::URL const& url)
++{
++    auto origin = session.origin.origin();
++    if (session.include_site ? !url.origin().is_same_site(origin) : !url.origin().is_same_origin(origin))
++        return false;
++    if (url.equals(session.refresh_url, URL::ExcludeFragment::Yes))
++        return false;
++
++    auto path = url.serialize_path();
++    for (auto const& rule : session.rules.in_reverse()) {
++        if (!host_matches_pattern(url, rule.domain))
++            continue;
++        auto rule_path = rule.path.bytes_as_string_view();
++        if (!path.starts_with(rule_path))
++            continue;
++        if (path.length() == rule_path.length() || rule_path.ends_with('/') || path[rule_path.length()] == '/')
++            return rule.include;
++    }
++    return true;
++}
++
++// https://w3c.github.io/webappsec-dbsc/#algo-create-session, bez sprawdzenia /.well-known
++RefPtr<DeviceBoundSessions::Session> DeviceBoundSessions::parse_instructions(StringView json, URL::URL const& destination)
++{
++    auto value = JsonValue::from_string(json);
++    if (value.is_error() || !value.value().is_object())
++        return {};
++    auto const& object = value.value().as_object();
++    if (object.has("continue"sv) && object.get_bool("continue"sv) != true)
++        return {};
++
++    auto id = object.get_string("session_identifier"sv);
++    auto scope = object.get_object("scope"sv);
++    auto credentials = object.get_array("credentials"sv);
++    if (!id.has_value() || !scope.has_value() || !credentials.has_value() || credentials->is_empty())
++        return {};
++    // Identyfikator wraca do serwera w nagłówku, więc musi się w nim zmieścić.
++    for (auto c : id->bytes()) {
++        if (c < 0x20 || c > 0x7e)
++            return {};
++    }
++    auto include_site = scope->get_bool("include_site"sv);
++    if (!include_site.has_value())
++        return {};
++
++    auto session = adopt_ref(*new Session);
++    session->site = site_of(destination);
++    session->id = *id;
++    session->destination = destination;
++    session->refresh_url = destination;
++    session->include_site = *include_site;
++    session->instructions = MUST(String::from_utf8(json));
++
++    if (auto refresh_url = object.get_string("refresh_url"sv); refresh_url.has_value()) {
++        auto url = URL::Parser::basic_parse(*refresh_url, destination);
++        if (!url.has_value())
++            return {};
++        session->refresh_url = url.release_value();
++    }
++    auto origin = scope->get_string("origin"sv);
++    auto default_origin = destination.origin().serialize();
++    auto origin_url = URL::Parser::basic_parse(origin.has_value() ? origin->bytes_as_string_view() : default_origin.bytes_as_string_view());
++    if (!origin_url.has_value() || origin_url->origin().is_opaque())
++        return {};
++    session->origin = origin_url.release_value();
++
++    if (!session->origin.origin().is_same_site(destination.origin()) || !session->refresh_url.origin().is_same_site(destination.origin()))
++        return {};
++    if (!HTTP::Cookie::denotes_secure_connection(session->refresh_url))
++        return {};
++    if (session->include_site && (!session->origin.host().has_value() || session->origin.host()->serialize() != session->site))
++        return {};
++
++    if (auto rules = scope->get_array("scope_specification"sv); rules.has_value()) {
++        for (size_t i = 0; i < rules->size(); ++i) {
++            auto const& rule = rules->at(i);
++            if (!rule.is_object())
++                return {};
++            auto type = rule.as_object().get_string("type"sv);
++            if (!type.has_value() || !type->is_one_of("include"sv, "exclude"sv))
++                return {};
++            session->rules.append({ *type == "include"sv, rule.as_object().get_string("domain"sv).copy().value_or("*"_string), rule.as_object().get_string("path"sv).copy().value_or("/"_string) });
++        }
++    }
++    for (size_t i = 0; i < credentials->size(); ++i) {
++        auto const& credential = credentials->at(i);
++        if (!credential.is_object() || credential.as_object().get_string("type"sv) != "cookie"sv)
++            return {};
++        auto name = credential.as_object().get_string("name"sv);
++        if (!name.has_value() || name->is_empty())
++            return {};
++        auto attributes = credential.as_object().get_string("attributes"sv).copy().value_or({});
++        if (attributes.bytes_as_string_view().contains("partitioned"sv, CaseSensitivity::CaseInsensitive))
++            return {};
++        session->credentials.append({ *name, move(attributes) });
++    }
++    return session;
++}
++
++void DeviceBoundSessions::send(ByteString method, URL::URL const& url, Vector<HTTP::Header> headers, bool with_cookies, OnResponse on_response)
++{
++    struct Exchange : public RefCounted<Exchange> {
++        RefPtr<Requests::Request> request;
++        RefPtr<Core::Timer> timeout;
++        OnResponse on_response;
++    };
++    auto exchange = adopt_ref(*new Exchange);
++    exchange->on_response = move(on_response);
++    m_own_requests.append(url);
++
++    auto finish = [weak_this = make_weak_ptr<DeviceBoundSessions>(), url, exchange](Optional<Response> response) {
++        auto on_response = move(exchange->on_response);
++        if (!on_response)
++            return;
++        // Zapytania nie wolno zniszczyć w jego własnym wywołaniu.
++        Core::deferred_invoke([request = move(exchange->request), timeout = move(exchange->timeout)] { });
++        if (!weak_this)
++            return;
++        weak_this->m_own_requests.remove_first_matching([&](auto const& other) { return other == url; });
++        on_response(move(response));
++    };
++
++    headers.append({ "User-Agent"sv, Web::default_user_agent });
++    if (auto client = Application::request_server_client(m_is_private); !client.is_error()) {
++        exchange->request = client.value()->start_request(method, url, HTTP::Cookie::SameSiteContext::same_site(), *HTTP::HeaderList::create(move(headers)), {}, HTTP::CacheMode::NoStore,
++            with_cookies ? HTTP::Cookie::IncludeCredentials::Yes : HTTP::Cookie::IncludeCredentials::No);
++    }
++    if (!exchange->request) {
++        Core::deferred_invoke([finish] { finish({}); });
++        return;
++    }
++
++    exchange->timeout = Core::Timer::create_single_shot(REQUEST_TIMEOUT, [exchange, finish] {
++        if (auto request = exchange->request)
++            request->stop();
++        finish({});
++    });
++    exchange->timeout->start();
++    exchange->request->set_buffered_request_finished_callback(
++        [finish](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> status, Optional<String> const&, Requests::CacheState, Core::ImmutableBytes payload) {
++            if (network_error.has_value() || !status.has_value() || payload.bytes().size() > MAXIMUM_BODY_SIZE)
++                return finish({});
++            finish(Response { *status, move(response_headers), ByteString::copy(payload.bytes()) });
++        });
++}
++
++// https://w3c.github.io/webappsec-dbsc/#algo-process-challenge
++void DeviceBoundSessions::store_challenges(URL::URL const& url, StringView header)
++{
++    auto list = HTTP::StructuredFields::parse<List>(header);
++    if (list.is_error())
++        return;
++    for (auto const& entry : list.value()) {
++        auto const* item = entry.get_pointer<Item>();
++        if (!item)
++            continue;
++        auto const* challenge = item->bare_item.get_pointer<ByteString>();
++        auto id = string_parameter(item->parameters, "id"sv);
++        if (!challenge || !id.has_value())
++            continue;
++        auto* session = find(url, *id);
++        if (!session)
++            continue;
++        session->challenge = MUST(String::from_byte_string(*challenge));
++        save(*session);
++    }
++}
++
++// https://w3c.github.io/webappsec-dbsc/#algo-process-session-registration
++void DeviceBoundSessions::did_receive_headers(URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& context, Vector<ByteString> const& registrations, Vector<ByteString> const& challenges)
++{
++    // Obca ramka ma w Ladybirdzie osobne ciasteczka, więc nie zakłada sesji strony, którą tylko udostępnia.
++    if (!has_signer() || !is_first_party(url, context) || !HTTP::Cookie::denotes_secure_connection(url) || m_own_requests.contains_slow(url))
++        return;
++
++    if (!challenges.is_empty())
++        store_challenges(url, ByteString::join(", "sv, challenges));
++    if (registrations.is_empty())
++        return;
++
++    auto list = HTTP::StructuredFields::parse<List>(ByteString::join(", "sv, registrations));
++    if (list.is_error())
++        return;
++    for (auto const& entry : list.value()) {
++        auto const* algorithms = entry.get_pointer<InnerList>();
++        if (!algorithms)
++            continue;
++        auto const& parameters = algorithms->parameters;
++        auto path = string_parameter(parameters, "path"sv);
++        auto challenge = string_parameter(parameters, "challenge"sv);
++        auto authorization = string_parameter(parameters, "authorization"sv);
++        if (!path.has_value() || challenge.has_value() != parameters.contains("challenge"sv) || authorization.has_value() != parameters.contains("authorization"sv))
++            continue;
++        if (parameters.contains("provider_key"sv) || parameters.contains("provider_session_id"sv) || parameters.contains("provider_url"sv))
++            continue;
++        auto supports_es256 = any_of(algorithms->items, [](auto const& item) {
++            auto const* token = item.bare_item.template get_pointer<Token>();
++            return token && token->value == "ES256"sv;
++        });
++        auto endpoint = URL::Parser::basic_parse(*path, url);
++        if (!supports_es256 || !endpoint.has_value() || !endpoint->origin().is_same_site(url.origin()) || !HTTP::Cookie::denotes_secure_connection(*endpoint))
++            continue;
++        // Ta sama odpowiedź potrafi przyjść z wielu zapytań naraz.
++        if (m_own_requests.contains_slow(*endpoint))
++            continue;
++        start_registration(url, endpoint.release_value(), move(challenge), move(authorization));
++    }
++}
++
++void DeviceBoundSessions::start_registration(URL::URL const& response_url, URL::URL endpoint, Optional<String> challenge, Optional<String> authorization)
++{
++    m_own_requests.append(endpoint);
++    ask_signer_in_background(SignerRequest::NewKey, {}, [weak_this = make_weak_ptr<DeviceBoundSessions>(), origin = response_url.origin().serialize(), endpoint = move(endpoint), challenge = move(challenge), authorization = move(authorization)](auto answer) mutable {
++        if (!weak_this)
++            return;
++        auto give_up = [weak_this, endpoint] {
++            if (weak_this)
++                weak_this->m_own_requests.remove_first_matching([&](auto const& other) { return other == endpoint; });
++        };
++        if (!answer.has_value() || answer->size() <= 64)
++            return give_up();
++
++        auto key = MUST(answer->slice(64, answer->size() - 64));
++        auto send = [weak_this, origin, endpoint, authorization, key, give_up](Optional<String> proof) {
++            give_up();
++            if (!weak_this)
++                return;
++            Vector<HTTP::Header> headers;
++            headers.append({ "Origin"sv, origin.to_byte_string() });
++            if (proof.has_value())
++                headers.append({ "Secure-Session-Response"sv, quoted(*proof) });
++            if (authorization.has_value())
++                headers.append({ "Authorization"sv, authorization->to_byte_string() });
++            weak_this->send("POST"sv, endpoint, move(headers), true, [weak_this, endpoint, key](auto response) {
++                if (weak_this && response.has_value() && response->status >= 200 && response->status < 300)
++                    weak_this->did_register(endpoint, key, response.release_value());
++            });
++        };
++        if (!challenge.has_value() && !authorization.has_value())
++            return send({});
++        make_proof(key, answer->bytes().slice(0, 64), challenge, authorization, [send = move(send), give_up](auto proof) {
++            if (!proof.has_value())
++                return give_up();
++            send(move(proof));
++        });
++    });
++}
++
++void DeviceBoundSessions::did_register(URL::URL const& endpoint, ByteBuffer key, Response response)
++{
++    auto session = parse_instructions(response.body, endpoint);
++    if (!session)
++        return;
++    session->key = move(key);
++    session->last_used = UnixDateTime::now();
++
++    auto accept = [weak_this = make_weak_ptr<DeviceBoundSessions>(), session, endpoint, headers = response.headers] {
++        if (!weak_this)
++            return;
++        weak_this->add(*session);
++        if (auto challenge = headers->get("Secure-Session-Challenge"sv); challenge.has_value())
++            weak_this->store_challenges(endpoint, *challenge);
++    };
++    // Poddomena może objąć sesją całą witrynę tylko za zgodą domeny głównej.
++    if (!session->include_site || (endpoint.host().has_value() && endpoint.host()->serialize() == session->site))
++        return accept();
++
++    auto well_known = URL::Parser::basic_parse("/.well-known/device-bound-sessions"sv, session->origin);
++    if (!well_known.has_value())
++        return;
++    send("GET"sv, *well_known, {}, false, [accept, origin = endpoint.origin().serialize()](auto response) {
++        if (!response.has_value() || response->status != 200)
++            return;
++        auto value = JsonValue::from_string(response->body);
++        if (value.is_error() || !value.value().is_object())
++            return;
++        auto origins = value.value().as_object().get_array("registering_origins"sv);
++        if (!origins.has_value())
++            return;
++        for (size_t i = 0; i < origins->size(); ++i) {
++            if (origins->at(i).is_string() && origins->at(i).as_string() == origin)
++                return accept();
++        }
++    });
++}
++
++void DeviceBoundSessions::add(NonnullRefPtr<Session> session)
++{
++    // Strona musi móc ustawić choć jedno z ciasteczek, które opisała.
++    auto host = HTTP::Cookie::canonicalize_domain(session->destination);
++    auto can_set_any = any_of(session->credentials, [&](auto const& credential) {
++        auto cookie = bound_cookie(*session, credential);
++        return cookie.has_value() && host.has_value() && (cookie->host_only || HTTP::Cookie::domain_matches(*host, cookie->domain));
++    });
++    if (!can_set_any)
++        return;
++
++    if (auto* previous = find(session->destination, session->id))
++        remove(*previous);
++    auto& sessions = m_sessions.ensure(session->site);
++    if (sessions.size() >= MAXIMUM_SESSIONS_PER_SITE) {
++        NonnullRefPtr oldest = sessions.first();
++        remove(*oldest);
++    }
++    save(session);
++    m_sessions.ensure(session->site).append(move(session));
++}
++
++void DeviceBoundSessions::prepare_cookies(CookieJar& cookie_jar, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& context, HTTP::Cookie::SameSiteContext same_site_context, Function<void()> on_ready)
++{
++    // INTEROP: O odnowienie może poprosić tylko sama witryna, jak bez allowed_refresh_initiators. Obca strona
++    //          mogłaby po czasie odpowiedzi poznać, czy ktoś jest gdzieś zalogowany.
++    if (m_sessions.is_empty() || !has_signer() || same_site_context.status != HTTP::Cookie::SameSiteStatus::SameSite)
++        return on_ready();
++    auto http_url = http_url_of(url);
++    if (!is_first_party(http_url, context) || !m_sessions.contains(site_of(http_url)))
++        return on_ready();
++    prepare_next(cookie_jar.make_weak_ptr<CookieJar>(), move(http_url), context, same_site_context, {}, move(on_ready));
++}
++
++// https://w3c.github.io/webappsec-dbsc/#algo-identify-session-needing-refresh
++void DeviceBoundSessions::prepare_next(WeakPtr<CookieJar> cookie_jar, URL::URL url, Optional<HTTP::Cookie::PartitionContext> context, HTTP::Cookie::SameSiteContext same_site_context, Vector<String> deferred, Function<void()> on_ready)
++{
++    auto sessions = m_sessions.get(site_of(url)).copy().value_or({});
++    if (!cookie_jar || sessions.is_empty())
++        return on_ready();
++
++    auto host = HTTP::Cookie::canonicalize_domain(url);
++    auto now = MonotonicTime::now();
++    auto oldest = UnixDateTime::now() - LIFETIME;
++    Optional<Vector<String>> cookie_names;
++    auto is_missing_credential = [&](Session const& session) {
++        if (!cookie_names.has_value()) {
++            cookie_names = Vector<String> {};
++            for (auto const& cookie : cookie_jar->get_all_cookies_cookiestore(url, context, same_site_context))
++                cookie_names->append(cookie.name);
++            // NB: Lista dla skryptów pomija ciasteczka HttpOnly, a te są tu najważniejsze.
++            auto header = cookie_jar->get_cookie(url, HTTP::Cookie::Source::Http, context, same_site_context);
++            for (auto part : header.bytes_as_string_view().split_view("; "sv))
++                cookie_names->append(MUST(String::from_utf8(part.substring_view(0, part.find('=').value_or(0)))));
++        }
++        return any_of(session.credentials, [&](auto const& credential) {
++            auto cookie = bound_cookie(session, credential);
++            return cookie.has_value() && host.has_value() && HTTP::Cookie::cookie_matches_url(*cookie, url, *host, HTTP::Cookie::Source::Http, same_site_context)
++                && !cookie_names->contains_slow(cookie->name);
++        });
++    };
++
++    for (auto& session : sessions) {
++        if (session->last_used < oldest) {
++            remove(*session);
++            continue;
++        }
++        if (deferred.contains_slow(session->id) || (session->wait_until.has_value() && now < *session->wait_until))
++            continue;
++        if (!is_in_scope(*session, url) || !is_missing_credential(*session))
++            continue;
++
++        deferred.append(session->id);
++        auto origin = url.origin().serialize();
++        session->on_refreshed.append([weak_this = make_weak_ptr<DeviceBoundSessions>(), cookie_jar, url = move(url), context = move(context), same_site_context, deferred = move(deferred), on_ready = move(on_ready)] mutable {
++            if (weak_this)
++                weak_this->prepare_next(cookie_jar, move(url), move(context), same_site_context, move(deferred), move(on_ready));
++            else
++                on_ready();
++        });
++        if (!session->is_refreshing) {
++            session->is_refreshing = true;
++            refresh(session, move(origin), 0);
++        }
++        return;
++    }
++    on_ready();
++}
++
++void DeviceBoundSessions::finish_refresh(Session& session, bool succeeded)
++{
++    session.is_refreshing = false;
++    session.wait_until = MonotonicTime::now() + (succeeded ? PAUSE_AFTER_REFRESH : PAUSE_AFTER_FAILURE);
++    for (auto& on_refreshed : exchange(session.on_refreshed, {}))
++        on_refreshed();
++}
++
++// https://w3c.github.io/webappsec-dbsc/#algo-session-request
++void DeviceBoundSessions::refresh(NonnullRefPtr<Session> session, String origin, u32 attempt)
++{
++    auto send = [weak_this = make_weak_ptr<DeviceBoundSessions>(), session, origin, attempt](Optional<String> proof) {
++        if (!weak_this)
++            return;
++        Vector<HTTP::Header> headers;
++        headers.append({ "Origin"sv, origin.to_byte_string() });
++        headers.append({ "Sec-Secure-Session-Id"sv, quoted(session->id) });
++        if (proof.has_value())
++            headers.append({ "Secure-Session-Response"sv, quoted(*proof) });
++        auto destination = session->refresh_url;
++        weak_this->send("POST"sv, destination, move(headers), true, [weak_this, session, origin, attempt, destination](auto response) {
++            if (!weak_this)
++                return;
++            if (!response.has_value() || session->is_removed)
++                return weak_this->finish_refresh(*session, false);
++            auto status = response->status;
++            auto challenge = response->headers->get("Secure-Session-Challenge"sv);
++            if (challenge.has_value())
++                weak_this->store_challenges(destination, *challenge);
++
++            if (status == 403 && challenge.has_value() && attempt + 1 < MAXIMUM_ATTEMPTS)
++                return weak_this->refresh(session, origin, attempt + 1);
++            // Serwer mówi, że sesji już nie ma. 407 i 429 to kłopoty po drodze.
++            if (status >= 400 && status < 500 && status != 407 && status != 429 && status != 403) {
++                weak_this->remove(*session);
++                return weak_this->finish_refresh(*session, false);
++            }
++            if (status < 200 || status >= 300)
++                return weak_this->finish_refresh(*session, false);
++
++            session->last_used = UnixDateTime::now();
++            if (!response->body.is_empty()) {
++                auto update = parse_instructions(response->body, destination);
++                if (!update || update->id != session->id || update->site != session->site) {
++                    weak_this->remove(*session);
++                    return weak_this->finish_refresh(*session, false);
++                }
++                session->destination = update->destination;
++                session->refresh_url = update->refresh_url;
++                session->origin = update->origin;
++                session->include_site = update->include_site;
++                session->rules = move(update->rules);
++                session->credentials = move(update->credentials);
++                session->instructions = update->instructions;
++            }
++            weak_this->save(*session);
++            weak_this->finish_refresh(*session, true);
++        });
++    };
++
++    if (!session->challenge.has_value())
++        return send({});
++    make_proof(session->key, {}, session->challenge, {}, [weak_this = make_weak_ptr<DeviceBoundSessions>(), session, send = move(send)](auto proof) {
++        if (proof.has_value())
++            return send(move(proof));
++        if (weak_this)
++            weak_this->finish_refresh(*session, false);
++    });
++}
++
++}
+diff --git a/Libraries/LibWebView/DeviceBoundSessions.h b/Libraries/LibWebView/DeviceBoundSessions.h
+new file mode 100644
+index 00000000..0313652a
+--- /dev/null
++++ b/Libraries/LibWebView/DeviceBoundSessions.h
+@@ -0,0 +1,117 @@
++/*
++ * Copyright (c) 2026-present, the Majestic developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#pragma once
++
++#include <AK/ByteBuffer.h>
++#include <AK/Function.h>
++#include <AK/HashMap.h>
++#include <AK/Optional.h>
++#include <AK/RefCounted.h>
++#include <AK/String.h>
++#include <AK/Time.h>
++#include <AK/Vector.h>
++#include <AK/Weakable.h>
++#include <LibCore/Handle.h>
++#include <LibDatabase/Forward.h>
++#include <LibHTTP/Cookie/Cookie.h>
++#include <LibHTTP/HeaderList.h>
++#include <LibURL/URL.h>
++#include <LibWebView/BrowsingSession.h>
++#include <LibWebView/Export.h>
++#include <LibWebView/Forward.h>
++
++namespace WebView {
++
++// Majestic: sesje przypięte do komputera (Device Bound Session Credentials), https://w3c.github.io/webappsec-dbsc/
++// Serwer wydaje krótko ważne ciasteczka, a po nowe trzeba się podpisać kluczem, który nie opuszcza układu TPM.
++// Bez umowy między stronami o wspólnym kluczu (provider_*) i bez nagłówka Secure-Session-Skipped.
++class WEBVIEW_API DeviceBoundSessions : public Weakable<DeviceBoundSessions> {
++    AK_MAKE_NONCOPYABLE(DeviceBoundSessions);
++    AK_MAKE_NONMOVABLE(DeviceBoundSessions);
++
++public:
++    AK_ALLOC_WITH_KMALLOC;
++
++    // Połączenie z programem, który trzyma klucze: strażnikiem albo oknem Majestic. Bez niego sesje nie powstają.
++    static void set_signer(Core::Handle);
++
++    static ErrorOr<NonnullOwnPtr<DeviceBoundSessions>> create(Database::Database&);
++    static NonnullOwnPtr<DeviceBoundSessions> create(IsPrivate);
++    ~DeviceBoundSessions();
++
++    // Nagłówki Secure-Session-Registration i Secure-Session-Challenge odpowiedzi.
++    void did_receive_headers(URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, Vector<ByteString> const& registrations, Vector<ByteString> const& challenges);
++
++    // Woła on_ready, gdy zapytanie może dostać ciasteczka, w razie potrzeby najpierw odnawiając te przypięte.
++    void prepare_cookies(CookieJar&, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext, Function<void()> on_ready);
++
++    void remove_sessions_used_since(UnixDateTime);
++
++    struct Rule {
++        bool include { false };
++        String domain;
++        String path;
++    };
++    struct Credential {
++        String name;
++        String attributes;
++    };
++    struct Session : public RefCounted<Session> {
++        String site;
++        String id;
++        URL::URL destination;
++        URL::URL refresh_url;
++        URL::URL origin;
++        bool include_site { false };
++        Vector<Rule> rules;
++        Vector<Credential> credentials;
++        Optional<String> challenge;
++        ByteBuffer key;
++        UnixDateTime last_used;
++        // Opis od serwera, z którego sesję można odtworzyć po ponownym uruchomieniu.
++        String instructions;
++
++        bool is_refreshing { false };
++        bool is_removed { false };
++        Optional<MonotonicTime> wait_until;
++        Vector<Function<void()>> on_refreshed;
++    };
++    static RefPtr<Session> parse_instructions(StringView json, URL::URL const& destination);
++    static bool is_in_scope(Session const&, URL::URL const&);
++    static bool host_matches_pattern(URL::URL const&, StringView pattern);
++
++private:
++    struct PersistedStorage;
++    struct Response {
++        u32 status { 0 };
++        NonnullRefPtr<HTTP::HeaderList> headers;
++        ByteString body;
++    };
++    using OnResponse = Function<void(Optional<Response>)>;
++
++    DeviceBoundSessions(OwnPtr<PersistedStorage>, IsPrivate);
++
++    Session* find(URL::URL const&, StringView id);
++    void store_challenges(URL::URL const&, StringView header);
++    void start_registration(URL::URL const& response_url, URL::URL endpoint, Optional<String> challenge, Optional<String> authorization);
++    void did_register(URL::URL const& endpoint, ByteBuffer key, Response);
++    void add(NonnullRefPtr<Session>);
++    void refresh(NonnullRefPtr<Session>, String origin, u32 attempt);
++    void finish_refresh(Session&, bool succeeded);
++    void remove(Session&);
++    void save(Session const&);
++    void prepare_next(WeakPtr<CookieJar>, URL::URL, Optional<HTTP::Cookie::PartitionContext>, HTTP::Cookie::SameSiteContext, Vector<String> deferred, Function<void()> on_ready);
++    void send(ByteString method, URL::URL const&, Vector<HTTP::Header>, bool with_cookies, OnResponse);
++
++    IsPrivate m_is_private { IsPrivate::No };
++    OwnPtr<PersistedStorage> m_storage;
++    HashMap<String, Vector<NonnullRefPtr<Session>>> m_sessions;
++    // Adresy zapytań, które ta klasa sama wysłała i których odpowiedzi sama czyta.
++    Vector<URL::URL> m_own_requests;
++};
++
++}
+diff --git a/Libraries/LibWebView/Forward.h b/Libraries/LibWebView/Forward.h
+index aa9522ee..6c4f8ab9 100644
+--- a/Libraries/LibWebView/Forward.h
++++ b/Libraries/LibWebView/Forward.h
+@@ -40,6 +40,7 @@ class CaptureAuthorizer;
+ class CompositorClient;
+ class CompositorPresentationClient;
+ class CookieJar;
++class DeviceBoundSessions;
+ class DefaultBrowser;
+ class DownloadStore;
+ class Extension;
 diff --git a/Libraries/LibWebView/ViewImplementation.cpp b/Libraries/LibWebView/ViewImplementation.cpp
 index 2c6d66fc..4db061ae 100644
 --- a/Libraries/LibWebView/ViewImplementation.cpp
@@ -14,6 +1529,110 @@ index 2c6d66fc..4db061ae 100644
      if (request == "dump-session-history"sv)
          dump_session_history("debug-request"sv, SessionHistoryDumpMode::Always);
      if (request == "dump-site-isolation-process-tree"sv) {
+diff --git a/Services/Hub/CMakeLists.txt b/Services/Hub/CMakeLists.txt
+index cbefb76a..abb0f511 100644
+--- a/Services/Hub/CMakeLists.txt
++++ b/Services/Hub/CMakeLists.txt
+@@ -30,7 +30,7 @@ add_executable(Hub ${SOURCES})
+ add_dependencies(Hub hubipc)
+ target_include_directories(Hub PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
+ target_include_directories(Hub PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
+-target_link_libraries(Hub PRIVATE hub_service hubipc LibCore LibGfx LibHTTP LibIPC LibMain LibRequests LibURL LibWebView)
++target_link_libraries(Hub PRIVATE hub_service hubipc LibCore LibDatabase LibGfx LibHTTP LibIPC LibMain LibRequests LibURL LibWebView)
+ 
+ if (WIN32)
+     ladybird_windows_bin(Hub CONSOLE)
+diff --git a/Services/Hub/main.cpp b/Services/Hub/main.cpp
+index 64164532..43059c5c 100644
+--- a/Services/Hub/main.cpp
++++ b/Services/Hub/main.cpp
+@@ -9,9 +9,12 @@
+ #include <Hub/HubRustFFI.h>
+ #include <Hub/LaunchArguments.h>
+ #include <Hub/Proxies.h>
++#include <LibCore/Process.h>
+ #include <LibCore/GeolocationProvider.h>
+ #include <LibCore/System.h>
++#include <LibDatabase/Encryption.h>
+ #include <LibMain/Main.h>
++#include <LibWebView/DeviceBoundSessions.h>
+ #include <LibWebView/BrowserProcess.h>
+ #if defined(AK_OS_WINDOWS)
+ #    include <AK/Windows.h>
+@@ -53,10 +56,15 @@ static ErrorOr<Core::Handle> take_ui_pipe(Optional<pid_t> ui_pid)
+ {
+     if (!ui_pid.has_value())
+         return Error::from_string_literal("The UI did not tell the Hub its process");
+-    HANDLE ui_process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, static_cast<DWORD>(*ui_pid));
+-    if (!ui_process)
+-        return Error::from_windows_error();
+-    auto ui_process_handle = Core::Handle::adopt(ui_process);
++    // Majestic: łącznik nie pozwala się otworzyć po numerze, więc przekazuje własny uchwyt.
++    auto ui_process_handle = TRY([&]() -> ErrorOr<Core::Handle> {
++        if (auto inherited = Core::take_inherited_handle("majestic-ui"sv); !inherited.is_error())
++            return inherited.release_value();
++        HANDLE ui_process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, static_cast<DWORD>(*ui_pid));
++        if (!ui_process)
++            return Error::from_windows_error();
++        return Core::Handle::adopt(ui_process);
++    }());
+ 
+     WebView::Application::handle_broker_server().add_child(ui_process_handle, TRY(Core::take_inherited_handle("ui-handle-broker"sv)));
+     return Core::take_inherited_handle("ipc"sv);
+@@ -73,6 +81,27 @@ void* hub_take_ui_pipe(Process* process)
+ }
+ #endif
+ 
++#if defined(AK_OS_WINDOWS)
++// Majestic: klucz baz profilu przychodzi rurą, bo argumenty i środowisko procesu może przeczytać każdy program.
++static ErrorOr<void> take_database_key()
++{
++    auto pipe = Core::take_inherited_handle("majestic-key"sv);
++    if (pipe.is_error())
++        return {};
++    Array<u8, 32> key;
++    DWORD total = 0;
++    while (total < key.size()) {
++        DWORD count = 0;
++        if (!ReadFile(pipe.value().native(), key.data() + total, static_cast<DWORD>(key.size()) - total, &count, nullptr) || count == 0)
++            return Error::from_string_literal("Majestic: klucz profilu nie dotarł");
++        total += count;
++    }
++    Database::set_encryption_key(key);
++    SecureZeroMemory(key.data(), key.size());
++    return {};
++}
++#endif
++
+ static void install_ui_proxies(Application& application)
+ {
+     // NB: Translation on macOS needs the UI's run loop.
+@@ -106,6 +135,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
+     MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+ #endif
+     AK::set_rich_debug_enabled(true);
++#if defined(AK_OS_WINDOWS)
++    TRY(Hub::FFI::take_database_key());
++    // Majestic: przez to połączenie sesje przypięte do komputera dostają podpisy z TPM.
++    if (auto signer = Core::take_inherited_handle("majestic-podpis"sv); !signer.is_error())
++        WebView::DeviceBoundSessions::set_signer(signer.release_value());
++#endif
+ 
+     Hub::FFI::Process process { .arguments = arguments };
+     auto launch = Hub::LaunchArguments::inspect(arguments.strings.slice(1));
+diff --git a/Services/RequestServer/RequestServerControlClient.ipc b/Services/RequestServer/RequestServerControlClient.ipc
+index e76df4eb..a8a6bffa 100644
+--- a/Services/RequestServer/RequestServerControlClient.ipc
++++ b/Services/RequestServer/RequestServerControlClient.ipc
+@@ -20,6 +20,8 @@ endpoint RequestServerControlClient
+     // wants_authorization: whether the request also sends stored HTTP authentication credentials, which are those of
+     // the authentication entry if there is one, and those that cover the URL otherwise.
+     retrieve_http_cookie(int client_id, u64 request_id, ::RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id) =|
++    // The Secure-Session-Registration and Secure-Session-Challenge headers of a response that may use cookies.
++    device_bound_session_headers(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, Vector<ByteString> registrations, Vector<ByteString> challenges) =|
+     look_up_known_hsts_host(int client_id, u64 lookup_id, String host) =|
+     look_up_authentication_entry(int client_id, u64 lookup_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) =|
+     prompt_for_credentials(int client_id, u64 prompt_id, u64 page_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) =|
 diff --git a/Services/RequestServer/Rust/src/aia.rs b/Services/RequestServer/Rust/src/aia.rs
 index db31bfbc..e84fa611 100644
 --- a/Services/RequestServer/Rust/src/aia.rs
@@ -94,6 +1713,41 @@ index 1b94d3dd..6cf1c0f6 100644
      pub fn X509_cmp_current_time(time: *const ASN1_TIME) -> c_int;
      pub fn X509_get0_notBefore(certificate: *const X509) -> *const ASN1_TIME;
      pub fn X509_get0_notAfter(certificate: *const X509) -> *const ASN1_TIME;
+diff --git a/Services/RequestServer/Rust/src/request.rs b/Services/RequestServer/Rust/src/request.rs
+index ff5650c1..c29d3009 100644
+--- a/Services/RequestServer/Rust/src/request.rs
++++ b/Services/RequestServer/Rust/src/request.rs
+@@ -1905,6 +1905,30 @@ impl Request {
+             }
+         }
+ 
++        // https://w3c.github.io/webappsec-dbsc/#changes-to-fetch
++        if self.include_credentials == HTTP_Cookie_IncludeCredentials::Yes && self.state != State::ReadCache {
++            let values = |name: &[u8]| -> Vec<ByteString> {
++                self.client_response_headers()
++                    .headers()
++                    .iter()
++                    .filter(|header| header.name.eq_ignore_ascii_case(name))
++                    .map(|header| ByteString(header.value.to_vec()))
++                    .collect()
++            };
++            let registrations = values(b"Secure-Session-Registration");
++            let challenges = values(b"Secure-Session-Challenge");
++            if (!registrations.is_empty() || !challenges.is_empty()) && self.server.has_control_connection() {
++                self.server
++                    .post_to_control(request_server_control_client::messages::DeviceBoundSessionHeaders {
++                        client_id: self.client.id,
++                        url: self.wire_url.clone(),
++                        partition_context: self.cookie_partition_context(),
++                        registrations,
++                        challenges,
++                    });
++            }
++        }
++
+         // https://www.rfc-editor.org/rfc/rfc6797#section-8.1
+         // If an HTTP response, received over a secure transport, includes an STS header field, conforming to the
+         // grammar specified in Section 6.1, and there are no underlying secure transport errors or warnings, the UA
 diff --git a/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs b/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs
 new file mode 100644
 index 00000000..b78b6ed1

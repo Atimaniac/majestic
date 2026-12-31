@@ -1,26 +1,34 @@
 //! Sejf haseł: plik szyfrowany kluczem konta Windows (DPAPI) i import z pliku CSV wyeksportowanego w Edge.
 use serde::{Deserialize, Serialize};
-use windows::{Win32::{Foundation::{HLOCAL, LocalFree}, Security::Cryptography::*}, core::PCWSTR};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+use crate::{cipher::dpapi, guard, sync};
+use std::{path::PathBuf, time::Instant};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Login { pub origin: String, pub user: String, pub pass: String }
 impl Drop for Login { fn drop(&mut self) { self.pass.zeroize(); } }
 
-pub fn seal(data: &[u8]) -> Option<Vec<u8>> { dpapi(data, true) }
-pub fn open(data: &[u8]) -> Option<Vec<u8>> { dpapi(data, false) }
-fn dpapi(data: &[u8], enc: bool) -> Option<Vec<u8>> {
-    let i = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
-    let mut o = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        if enc { CryptProtectData(&i, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut o).ok()?; }
-        else { CryptUnprotectData(&i, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut o).ok()?; }
-        let s = std::slice::from_raw_parts_mut(o.pbData, o.cbData as usize);
-        let v = s.to_vec();
-        s.zeroize();
-        let _ = LocalFree(Some(HLOCAL(o.pbData as *mut _)));
-        Some(v)
+/// Plik zamknięty także kluczem strażnika.
+const GUARDED: &[u8] = b"MJSTR1\0";
+pub fn seal(data: &[u8]) -> Option<Vec<u8>> {
+    let Some(k) = guard::key() else { return dpapi(data, true) };
+    dpapi(&[GUARDED, &sync::seal(k, data, GUARDED)?].concat(), true)
+}
+pub fn open(data: &[u8]) -> Option<Vec<u8>> {
+    let d = dpapi(data, false)?;
+    match d.strip_prefix(GUARDED) { Some(b) => sync::open(guard::key()?, b, GUARDED), None => Some(d) }
+}
+/// Pierwszy start ze strażnikiem: pliki, które otworzyłoby samo konto Windows, dostają drugi zamek.
+pub fn take_over() -> Result<(), String> {
+    for n in ["klucz", "sejf", "konto"] {
+        let p = file(n);
+        let Some(d) = std::fs::read(&p).ok().and_then(|b| dpapi(&b, false)).map(Zeroizing::new) else { continue };
+        if d.starts_with(GUARDED) { continue; }
+        let b = seal(&d).ok_or("Nie mogę zaszyfrować danych kluczem strażnika.")?;
+        if open(&b).map(Zeroizing::new).as_ref() != Some(&d) { return Err("Dane zaszyfrowane kluczem strażnika nie dają się otworzyć.".into()); }
+        crate::store::write(&p, &b).map_err(|e| format!("Nie mogę zapisać {}: {e}", p.display()))?;
     }
+    Ok(())
 }
 
 /// Zaszyfrowany plik tego konta Windows. Gdy plik należy do innego konta (przeniesiona wersja portable),
@@ -31,23 +39,94 @@ fn own(d: &std::path::Path, name: &str, pc: &str) -> std::path::PathBuf {
     match std::fs::read(&p) { Ok(b) if open(&b).is_none() => d.join(format!("{name}-{pc}.bin")), _ => p }
 }
 
-pub struct Vault { pub items: Vec<Login>, pub locked: bool }
+const MAGIC: &[u8; 6] = b"MJPN1\0";
+/// Po tylu sekundach bez używania sejf na PIN sam się zamyka.
+const IDLE: u64 = 300;
+pub const SHORTEST_PIN: usize = 6;
+
+/// Sejf na PIN ma w pliku drugą warstwę: klucz powstaje z PIN-u (Argon2id), więc samo konto Windows go nie otworzy.
+enum Pin { Off, Closed(Vec<u8>), Open { salt: [u8; 16], key: sync::Key, saved: Vec<u8> } }
+/// Razem z hasłami zamyka się hasło kopii na Dysku Google, bo kopia też je zawiera.
+#[derive(Serialize, Deserialize)]
+struct Inside { items: Vec<Login>, copy_pass: Zeroizing<String> }
+
+pub struct Vault { pub items: Vec<Login>, pub locked: bool, pub copy_pass: Zeroizing<String>, pin: Pin, used: Instant, path: PathBuf }
 impl Vault {
-    pub fn load() -> Self {
-        let p = file("sejf");
-        let Ok(b) = std::fs::read(p) else { return Self { items: vec![], locked: false } };
-        match open(&b).and_then(|mut d| { let r = serde_json::from_slice(&d).ok(); d.zeroize(); r }) {
-            Some(items) => Self { items, locked: false },
+    pub fn load() -> Self { Self::from(file("sejf")) }
+    fn from(path: PathBuf) -> Self {
+        let mut v = Self { items: vec![], locked: false, copy_pass: Default::default(), pin: Pin::Off, used: Instant::now(), path };
+        let Ok(b) = std::fs::read(&v.path) else { return v };
+        match open(&b).map(Zeroizing::new) {
+            Some(d) if d.starts_with(MAGIC) => v.pin = Pin::Closed(d.to_vec()),
+            Some(d) => match serde_json::from_slice(&d) { Ok(i) => v.items = i, Err(_) => v.locked = true },
             // Pliku nie da się odczytać: nie wolno go nadpisać.
-            None => Self { items: vec![], locked: true },
+            None => v.locked = true,
         }
+        v
     }
-    pub fn save(&self) -> bool {
+    pub fn has_pin(&self) -> bool { !matches!(self.pin, Pin::Off) }
+    pub fn closed(&self) -> bool { matches!(self.pin, Pin::Closed(_)) }
+    pub fn touch(&mut self) { self.used = Instant::now(); }
+    pub fn idle(&self) -> bool { matches!(self.pin, Pin::Open { .. }) && self.used.elapsed().as_secs() >= IDLE }
+    pub fn unlock(&mut self, pin: &str) -> bool {
+        let Pin::Closed(b) = &self.pin else { return false };
+        let Some((salt, key, i)) = (|| {
+            let salt: [u8; 16] = b.get(6..22)?.try_into().ok()?;
+            let key = sync::derive(pin, &salt).ok()?;
+            let j = Zeroizing::new(sync::open(&key, b.get(22..)?, &b[..22])?);
+            Some((salt, key, serde_json::from_slice::<Inside>(&j).ok()?))
+        })() else { return false };
+        (self.items, self.copy_pass) = (i.items, i.copy_pass);
+        self.pin = Pin::Open { salt, key, saved: b.clone() };
+        self.touch();
+        true
+    }
+    /// Usuwa hasła i klucz z pamięci. Bez PIN-u nie ma czego zamykać.
+    pub fn close(&mut self) -> bool {
+        let Pin::Open { saved, .. } = &mut self.pin else { return false };
+        self.pin = Pin::Closed(std::mem::take(saved));
+        self.items.clear();
+        self.items.shrink_to_fit();
+        self.copy_pass = Default::default();
+        true
+    }
+    /// Ustawia, zmienia albo (None) usuwa PIN. Gdy zapis się nie uda, zostaje poprzedni stan.
+    pub fn set_pin(&mut self, pin: Option<&str>) -> bool {
+        if self.locked || self.closed() { return false; }
+        let new = match pin {
+            None => Pin::Off,
+            Some(p) => {
+                if p.chars().count() < SHORTEST_PIN { return false; }
+                let mut salt = [0; 16];
+                if getrandom::fill(&mut salt).is_err() { return false; }
+                let Ok(key) = sync::derive(p, &salt) else { return false };
+                Pin::Open { salt, key, saved: vec![] }
+            }
+        };
+        let old = std::mem::replace(&mut self.pin, new);
+        self.touch();
+        let ok = self.save();
+        if !ok { self.pin = old; }
+        ok
+    }
+    pub fn save(&mut self) -> bool {
         if self.locked { return false; }
-        let Ok(mut j) = serde_json::to_vec(&self.items) else { return false };
-        let s = seal(&j);
-        j.zeroize();
-        s.is_some_and(|b| crate::store::write(&file("sejf"), &b).is_ok())
+        let d = match &mut self.pin {
+            Pin::Closed(_) => return false,
+            Pin::Off => match serde_json::to_vec(&self.items) { Ok(j) => Zeroizing::new(j), Err(_) => return false },
+            Pin::Open { salt, key, .. } => {
+                let i = Inside { items: self.items.clone(), copy_pass: self.copy_pass.clone() };
+                let Ok(j) = serde_json::to_vec(&i).map(Zeroizing::new) else { return false };
+                let mut b = MAGIC.to_vec();
+                b.extend(*salt);
+                let Some(c) = sync::seal(key, &j, &b) else { return false };
+                b.extend(c);
+                Zeroizing::new(b)
+            }
+        };
+        let ok = seal(&d).is_some_and(|b| crate::store::write(&self.path, &b).is_ok());
+        if ok && let Pin::Open { saved, .. } = &mut self.pin { *saved = d.to_vec(); }
+        ok
     }
     /// Zwraca (dodane, zmienione).
     pub fn merge(&mut self, new: Vec<Login>) -> (usize, usize) {
@@ -137,7 +216,8 @@ mod tests {
     #[test]
     fn exact_origin_only() {
         let l = |o: &str, p: &str| Login { origin: o.into(), user: "ja".into(), pass: p.into() };
-        let mut v = Vault { items: vec![], locked: true };
+        let mut v = Vault::from(std::env::temp_dir().join("mj-brak-sejfu.bin"));
+        v.locked = true;
         assert_eq!(v.merge(vec![l("https://bank.pl", "1"), l("https://bank.pl", "2")]), (1, 1));
         assert_eq!(v.for_origin("https://bank.pl").len(), 1);
         for o in ["http://bank.pl", "https://bank.pl.zly.test", "https://x.bank.pl", ""] { assert!(v.for_origin(o).is_empty()); }
@@ -157,4 +237,34 @@ fn moved_to_another_pc() {
     assert!(own(&d, "sejf", "B").ends_with("sejf.bin"));
     std::fs::write(d.join("sejf.bin"), b"cudze").unwrap();
     assert!(own(&d, "sejf", "B").ends_with("sejf-B.bin"));
+}
+
+#[cfg(test)]
+#[test]
+fn pin_closes_the_vault() {
+    let p = std::env::temp_dir().join("mj-sejf-pin.bin");
+    let _ = std::fs::remove_file(&p);
+    let login = |u: &str| Login { origin: "https://a.pl".into(), user: u.into(), pass: "sekret-hasla".into() };
+    let mut v = Vault::from(p.clone());
+    v.merge(vec![login("a")]);
+    v.copy_pass = Zeroizing::new("haslo-kopii".into());
+    assert!(!v.set_pin(Some("12345")) && !v.has_pin());
+    assert!(v.set_pin(Some("246810")) && v.has_pin() && !v.closed());
+    v.merge(vec![login("b")]);
+    assert!(v.save() && v.close() && v.closed() && v.items.is_empty() && v.copy_pass.is_empty());
+    // Zamkniętego sejfu nie wolno nadpisać pustym.
+    assert!(!v.save() && !v.set_pin(None) && !v.close());
+    assert!(!v.unlock("000000") && v.closed());
+    // Samo konto Windows otwiera tylko pierwszą warstwę.
+    let d = open(&std::fs::read(&p).unwrap()).unwrap();
+    for t in ["sekret-hasla", "haslo-kopii", "a.pl"] { assert!(!d.windows(t.len()).any(|w| w == t.as_bytes())); }
+    let mut n = Vault::from(p.clone());
+    assert!(n.closed() && !n.locked && n.unlock("246810") && n.items.len() == 2 && *n.copy_pass == "haslo-kopii");
+    assert!(!n.idle());
+    n.used = Instant::now().checked_sub(std::time::Duration::from_secs(IDLE)).unwrap();
+    assert!(n.idle());
+    assert!(n.set_pin(Some("nowe hasło sejfu")) && n.close() && !n.unlock("246810") && n.unlock("nowe hasło sejfu"));
+    assert!(n.set_pin(None) && !n.has_pin());
+    assert_eq!(Vault::from(p.clone()).items.len(), 2);
+    let _ = std::fs::remove_file(&p);
 }

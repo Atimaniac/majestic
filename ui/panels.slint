@@ -34,6 +34,9 @@ export component Panel inherits Rectangle {
     in property <string> site;
     in property <int> pass-total;
     in property <bool> vault-locked;
+    // 0: bez PIN-u, 1: zamknięty, 2: otwarty.
+    in property <int> vault-pin;
+    property <bool> pin-form;
     in property <bool> csv-left;
     in property <string> lists-info;
     in property <string> version;
@@ -45,6 +48,8 @@ export component Panel inherits Rectangle {
     callback filter-marks(string);
     callback filter-history(string);
     callback add-password(string, string);
+    callback open-vault(string) -> bool;
+    callback set-pin(string) -> bool;
     callback create-account(string, string) -> bool;
     background: Theme.panel;
     clip: true;
@@ -86,7 +91,13 @@ export component Panel inherits Rectangle {
             }
         }
 
-        if root.kind == 2 : VerticalLayout {
+        if root.kind == 2 && root.vault-pin == 1 : VerticalLayout {
+            vertical-stretch: 1; spacing: 10px; alignment: start;
+            Note { text: "Sejf jest zamknięty. Wpisz PIN, żeby go otworzyć."; }
+            pin := Field { hint: "PIN albo hasło sejfu"; secret: true; accepted => { root.open-vault(self.text); self.text = ""; } }
+            Btn { primary: true; text: "Otwórz sejf"; enabled: pin.text != ""; clicked => { root.open-vault(pin.text); pin.text = ""; } }
+        }
+        if root.kind == 2 && root.vault-pin != 1 : VerticalLayout {
             vertical-stretch: 1; spacing: 10px;
             HorizontalLayout { spacing: 8px;
                 Btn { primary: true; text: "Importuj z Edge"; horizontal-stretch: 1; clicked => { root.act("import", 0); } }
@@ -122,6 +133,19 @@ export component Panel inherits Rectangle {
                 nu := Field { hint: "Login"; }
                 np := Field { hint: "Hasło"; secret: true; }
                 Btn { text: "Zapisz w sejfie"; enabled: np.text != ""; clicked => { root.add-password(nu.text, np.text); nu.text = ""; np.text = ""; } }
+            }
+            if !root.vault-locked : VerticalLayout { spacing: 8px; vertical-stretch: 0;
+                HorizontalLayout { spacing: 8px;
+                    if root.vault-pin == 2 : Btn { primary: true; text: "Zamknij sejf"; horizontal-stretch: 1; clicked => { root.act("vault-close", 0); } }
+                    Btn { text: root.pin-form ? "Anuluj" : root.vault-pin == 2 ? "Zmień PIN" : "Ustaw PIN sejfu"; horizontal-stretch: 1; clicked => { root.pin-form = !root.pin-form; } }
+                }
+                if root.pin-form : VerticalLayout { spacing: 8px;
+                    p1 := Field { hint: "Nowy PIN albo hasło (min. 6 znaków)"; secret: true; }
+                    p2 := Field { hint: "Powtórz"; secret: true; }
+                    Note { color: Theme.warn; text: "PIN-u nie da się odzyskać. Bez niego hasła przepadną, chyba że masz kopię na Dysku Google. Im dłuższy, tym trudniej go zgadnąć."; }
+                    Btn { primary: true; text: "Zapisz PIN"; enabled: p1.text.character-count >= 6 && p1.text == p2.text; clicked => { if root.set-pin(p1.text) { root.pin-form = false; } } }
+                    if root.vault-pin == 2 : Btn { text: "Usuń PIN"; danger: true; clicked => { if root.set-pin("") { root.pin-form = false; } } }
+                }
             }
         }
 

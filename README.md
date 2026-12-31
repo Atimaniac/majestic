@@ -1,70 +1,147 @@
 # Majestic
 
-![Ekran startowy](zrzuty/1-start.png)
+**A security-focused web browser for Windows 11, written in Rust.** Your sessions, cookies and passwords are encrypted on disk, locked to your computer's TPM chip, and kept away from other programs running on your own account.
 
-Przeglądarka dla Windows 11: interfejs w Rust i Slint, strony wyświetla Ladybird (tag 2026.52.1). Reklamy blokuje wbudowana w Ladybirda osłona `adblock-rust` z listami używanymi przez Brave. To prototyp, a Ladybird jest w wersji alfa.
+![Start screen](zrzuty/1-start.png)
 
-## Pobieranie (wersja portable)
+The interface is built with Rust and [Slint](https://slint.dev). Pages are rendered by [Ladybird](https://ladybird.org), an independent engine that is not based on Chromium, Gecko or WebKit. Ads and trackers are blocked with `adblock-rust`, using the filter lists Brave uses.
 
-1. Pobierz plik ZIP z zakładki [Releases](https://github.com/Atimaniac/majestic/releases) i rozpakuj go w krótkiej ścieżce, na przykład `C:\Majestic`.
-2. Uruchom `Majestic.exe`. Niczego nie trzeba instalować.
+> Majestic is a prototype and Ladybird is still in alpha. The security design has not been independently audited. The interface is currently in Polish.
 
-Zakładki, historia, ustawienia i sejf leżą w folderze `dane` obok programu, więc możesz go przenosić razem z danymi. Wyjątkiem są sejf haseł i połączenie z Google: szyfruje je konto Windows, dlatego na innym komputerze Majestic założy obok drugi, pusty sejf, a pierwszy zostawi nietknięty. Hasła przeniesiesz kopią na Dysku Google. Usunięcie pliku `portable.txt` przełącza program na dane w profilu Windows.
+## Security
 
-Potrzebny jest 64-bitowy Windows 11 i procesor z SSE4.2. Program nie ma podpisu cyfrowego, więc Windows może przy pierwszym uruchomieniu pokazać ostrzeżenie. Pierwsza strona po rozpakowaniu może ładować się nawet minutę, następne otwierają się od razu.
+Most account theft today does not start with a guessed password. Malware running on the victim's own account copies the browser's cookies and saved passwords, and the attacker walks straight into the logged-in session. Majestic is designed around that threat.
 
-## Jak to działa
+| Attack | What Majestic does |
+|---|---|
+| The profile folder is copied to another computer | Encrypted databases, with a key locked by the TPM and by your Windows account |
+| Another program on your account reads your cookies or passwords | The guard service gives the key only to the Majestic window it started itself *(installer version)* |
+| Another program reads or modifies the browser's memory | Every Majestic and engine process and thread is closed to it from the moment it starts |
+| A stolen cookie is used on another machine | Device-bound sessions: renewing it needs a signature from your TPM *(on websites that support it)* |
+| Someone sits down at your unlocked computer | The password vault has its own PIN and locks itself |
 
-`Majestic.exe` uruchamia `silnik/bin/majestic-silnik.exe` i rozmawia z nim wierszami JSON. Ten łącznik (`silnik/src`) jest interfejsem dla procesów Ladybirda, a strona ma własne okno wewnątrz okna Majestic. Awaria silnika nie zamyka przeglądarki.
+### Encrypted sessions and site data
 
-Cały kod Majestic jest w Rust, a wygląd okna w Slint. Sam Ladybird jest osobnym projektem w C++ i Rust, z niewielką łatką `silnik/ladybird.patch`.
+Cookies, localStorage and IndexedDB are stored in databases encrypted with **AES-256** and authenticated against tampering (SQLCipher 4 format). Plain databases from older Majestic versions are encrypted on first start.
 
-## Budowanie
+### Keys locked to your hardware
 
-1. Pobierz źródła Ladybirda w wersji 2026.52.1, nałóż łatkę (`git apply <majestic>/silnik/ladybird.patch`) i zbuduj cele `ladybird-*` według jego instrukcji. Dla wersji portable skonfiguruj go z `-DLADYBIRD_BASELINE_CPU_TARGET=ON`, inaczej silnik zadziała tylko na takim samym procesorze.
-2. `cargo build --release`
-3. Silnik obok `Majestic.exe`:
+The profile key is sealed by the **TPM**, when the computer has one, and by your Windows account. The TPM key never leaves the chip, so a copied profile is useless elsewhere.
+
+### The Majestic guard
+
+The installer adds a small Windows service that holds a second key for your sessions, password vault and account.
+
+- It launches the Majestic window itself and hands the key **only to that process**. Any other program that asks is refused.
+- The window starts with a clean environment and closed to other programs from its first instruction.
+- Program files live in Program Files, where they cannot be replaced without administrator rights.
+
+### Device-bound sessions
+
+Majestic implements the core of [Device Bound Session Credentials](https://w3c.github.io/webappsec-dbsc/). A website that supports the standard issues short-lived cookies, and each renewal must be signed by a P-256 key held by your TPM. A stolen cookie soon stops working. Websites that do not support it behave as before.
+
+### Password vault
+
+- Optional PIN or passphrase, stretched with **Argon2id** and encrypted with **XChaCha20-Poly1305**.
+- Locks after 5 minutes without use, when Windows is locked, and on demand.
+- Fills a login only when you click the key icon, and only on the exact address it was saved for.
+- A forgotten PIN cannot be recovered.
+
+### End-to-end encrypted backup
+
+The optional Google Drive backup is encrypted with your own password **before** it leaves the computer. It goes to a hidden app folder, and Majestic cannot see your other Drive files.
+
+### What it does not protect against
+
+Security claims are only useful with their limits:
+
+- **A program with administrator rights can do anything**, including bypassing the guard. Keep User Account Control turned on.
+- A program on your account can still watch the screen or click inside the Majestic window.
+- The **portable version has no guard**. Another program on your account could ask Windows and the TPM to unlock the profile key.
+- History, bookmarks, the list of open tabs, the page cache and files that websites store for themselves are **not** encrypted.
+- Clearing the TPM makes saved sessions unreadable. Reinstalling Windows makes both sessions and the vault unreadable, so keep a Google Drive backup of your passwords.
+
+## Download
+
+Get the latest version from [Releases](https://github.com/Atimaniac/majestic/releases).
+
+| | Installer (recommended) | Portable ZIP |
+|---|---|---|
+| Encrypted sessions, TPM, PIN vault, device-bound sessions | yes | yes |
+| Guard service | **yes** | no |
+| Administrator rights | during installation | not needed |
+| Data location | `%LOCALAPPDATA%\Majestic` | `dane` folder next to the program |
+
+You need 64-bit Windows 11 and a processor with SSE4.2. Majestic is not code-signed, so Windows may show a warning. Compare the SHA-256 value given with the release. The first page after installation can take up to a minute to load.
+
+**Portable:** unpack to a short path such as `C:\Majestic` and run `Majestic.exe`. You can move the folder with your bookmarks, history and settings. The vault, Google connection and sessions are tied to the Windows account and computer, so on another machine you start with an empty vault and sign in again. Passwords can be moved with the Google Drive backup. Removing `portable.txt` switches the program to the data in your Windows profile.
+
+**Once the installed version has used your data, only it can open that data.** Older and portable versions cannot. The guard's keys stay in the registry (`HKLM\SOFTWARE\Majestic`) after uninstalling, because without them the vault could not be opened after a reinstall.
+
+## Everyday features
+
+- **Bookmarks bar** with folders, search, and import from Edge or an HTML file exported by any browser.
+- **Password import from Edge:** export passwords to CSV at `edge://settings/autofill/passwords`, open the vault (padlock) and choose *Importuj z Edge*. Then click *Usuń plik CSV z jawnymi hasłami* to delete the unencrypted file.
+- **Private tabs**, sleeping tabs, downloads, history and themes.
+- **Recovery:** an engine crash does not close the browser. If the graphics driver closes Majestic, it comes back with your tabs.
+
+| Shortcut | Action | Shortcut | Action |
+|---|---|---|---|
+| Ctrl+T | New tab | Ctrl+L | Address bar |
+| Ctrl+Shift+N | Private tab | Ctrl+D | Bookmark page |
+| Ctrl+W | Close tab | Ctrl+Shift+O | Bookmarks |
+| Ctrl+Shift+T | Reopen tab | Ctrl+Shift+B | Bookmarks bar |
+| Ctrl+Tab | Next tab | Ctrl+H | History |
+| Ctrl+1..9 | Go to tab | Ctrl+J | Downloads |
+| F5 | Reload | F11 | Full screen |
+
+### Google Drive backup
+
+You need your own Google client, set up once:
+
+1. At https://console.cloud.google.com create a project and enable the **Google Drive API**.
+2. In **Google Auth Platform** set the app as external and add your address as a test user.
+3. Create an OAuth client of type **Desktop app** and download its JSON file.
+4. In Majestic open *Konto Majestic*, create a profile, choose *Wskaż plik JSON*, then *Połącz z Google*.
+
+In testing mode Google expires access after 7 days, and you need to connect again.
+
+## How it works
 
 ```
-cargo run --manifest-path narzedzia/Cargo.toml -- zbierz <Build/release Ladybirda> <folder programu>/silnik
-cargo run --manifest-path narzedzia/Cargo.toml -- silnik <źródła Ladybirda> <folder programu>/silnik
+majestic-straznik.exe   guard service (SYSTEM), installer version only
+  Majestic.exe          window, vault, bookmarks (Rust + Slint)
+    majestic-silnik.exe bridge to the engine (Rust)
+      ladybird-*.exe    network, rendering, GPU and media in separate processes
 ```
 
-4. ZIP portable: polecenie `portable` tego samego narzędzia. Uruchomione bez argumentów wypisuje pomoc.
+All Majestic code is Rust, with the interface described in Slint. Ladybird (tag 2026.52.1) is a separate project in C++ and Rust, used with the patch in `silnik/ladybird.patch`.
 
-Biblioteki Ladybirda używane przez łącznik potrzebują przy budowaniu Pythona, tak jak sam Ladybird. Zmienna `LADYBIRD_PYTHON` wskazuje, którego. `silnik/protokol.txt` pilnuje zgodności: gdy nowa wersja Ladybirda zmieni używane wiadomości, budowanie zatrzyma się i pokaże, które.
+## Building
 
-Ścieżka programu powinna być krótka, bo Windows ucina ścieżki dłuższe niż 260 znaków. Dane użytkownika są w `%LOCALAPPDATA%\Majestic` (zmienna `MAJESTIC_DATA` wskazuje inny folder, też krótki). `MAJESTIC_SILNIK_EXE` wskazuje inny łącznik, a `MAJESTIC_LOG` plik dziennika silnika.
+1. Get the Ladybird 2026.52.1 sources, apply the patch (`git apply <majestic>/silnik/ladybird.patch`) and build the `ladybird-*` targets following its instructions. For packages configure it with `-DLADYBIRD_BASELINE_CPU_TARGET=ON`, otherwise the engine only runs on the same type of processor.
+2. Run `cargo build --release`.
+3. Replace the stock `sqlite3.dll` with one built from [SQLite3 Multiple Ciphers](https://github.com/utelle/SQLite3MultipleCiphers) 2.8.0. The engine cannot open the profile without it:
 
-## Zakładki
+```
+clang-cl /O2 /MD "-DSQLITE_API=__declspec(dllexport)" -DSQLITE_ENABLE_UNLOCK_NOTIFY=1 -DSQLITE_ENABLE_COLUMN_METADATA=1 sqlite3mc_amalgamation.c /LD /Fe:sqlite3.dll
+```
 
-Pasek zakładek jest pod adresem. To, co się nie mieści, rozwija przycisk z trzema kropkami. Prawy przycisk myszy na zakładce otwiera ją w nowej karcie, przesuwa na początek albo usuwa. Gwiazdka na końcu paska otwiera listę z wyszukiwaniem i importem: **Importuj z Edge** czyta ulubione i ich ikony z profilu Edge na tym komputerze, a **Importuj z pliku HTML** przyjmuje eksport z dowolnej przeglądarki.
+4. Put the engine next to `Majestic.exe`:
 
-## Import haseł z Edge
+```
+cargo run --manifest-path narzedzia/Cargo.toml -- zbierz <Ladybird Build/release> <program folder>/silnik
+cargo run --manifest-path narzedzia/Cargo.toml -- silnik <Ladybird sources> <program folder>/silnik
+```
 
-1. W Edge otwórz `edge://settings/autofill/passwords` i w menu przy liście wybierz eksport haseł.
-2. W Majestic otwórz sejf (kłódka), kliknij **Importuj z Edge** i wskaż plik CSV.
-3. Kliknij **Usuń plik CSV z jawnymi hasłami**.
+5. Packages: the `portable` command of the same tool makes the ZIP. The `program` command prepares a folder for the installer, built with Inno Setup 6.3 or later: `ISCC /DFolder=<that folder> instalator.iss`. Run the tool without arguments for help.
 
-Sejf jest zaszyfrowany kluczem konta Windows. Login wypełnia się po kliknięciu klucza na pasku i tylko na dokładnie tym samym adresie, dla którego został zapisany.
+The Ladybird libraries used by the bridge need Python at build time (`LADYBIRD_PYTHON` selects which one). `silnik/protokol.txt` guards compatibility: if a new Ladybird version changes a message Majestic uses, the build stops and names it.
 
-## Konto Majestic i Dysk Google
+Keep paths short, because Windows cuts them at 260 characters. For development, `MAJESTIC_DATA` selects another data folder, `MAJESTIC_SILNIK_EXE` another bridge and `MAJESTIC_LOG` an engine log file. The guard ignores these when the user sets them.
 
-Kopia profilu jest szyfrowana Twoim hasłem (Argon2id, XChaCha20-Poly1305) i trafia do ukrytego folderu aplikacji na Twoim Dysku Google. Majestic nie widzi innych plików na Dysku. Potrzebny jest własny klient Google, raz:
-
-1. Na https://console.cloud.google.com utwórz projekt i włącz **Google Drive API**.
-2. W **Google Auth Platform** ustaw aplikację jako zewnętrzną i dodaj swój adres do użytkowników testowych.
-3. Utwórz klienta OAuth typu **Aplikacja komputerowa** i pobierz plik JSON.
-4. W Majestic: **Konto Majestic**, utwórz profil, **Wskaż plik JSON**, **Połącz z Google**.
-
-W trybie testowym Google wygasza dostęp po 7 dniach i trzeba połączyć konto ponownie.
-
-## Skróty
-
-Ctrl+T nowa karta, Ctrl+Shift+N prywatna, Ctrl+W zamknij, Ctrl+Shift+T przywróć, Ctrl+Tab następna, Ctrl+1..9, Ctrl+L adres, Ctrl+D zakładka, Ctrl+H historia, Ctrl+J pobrane, Ctrl+Shift+O zakładki, Ctrl+Shift+B pasek zakładek, F5, F11.
-
-## Licencje składników
+## Component licences
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg)](https://slint.dev)
 
-Slint (GPL-3.0 albo licencja Royalty-free z informacją o Slint), Ladybird (BSD-2-Clause, treść w `silnik/LICENCJA-Ladybird.txt`), adblock-rust (MPL-2.0), listy EasyList, uBlock Origin, Brave i polskie filtry (pobierane przy uruchomieniu, każda na swojej licencji).
+Slint (GPL-3.0 or the Royalty-free licence with attribution), Ladybird (BSD-2-Clause, see `silnik/LICENCJA-Ladybird.txt`), SQLite3 Multiple Ciphers (MIT, see `silnik/LICENCJA-SQLite3MC.txt`), adblock-rust (MPL-2.0), and the EasyList, uBlock Origin, Brave and Polish filter lists (downloaded at run time, each under its own licence).

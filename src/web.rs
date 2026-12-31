@@ -2,10 +2,10 @@
 //! Awaria silnika nie zamyka przeglądarki.
 use crate::{ads, app::{self, act, note, refresh, with}, win};
 use serde_json::{Value, json};
-use std::{cell::RefCell, io::{BufRead, BufReader, Write}, os::windows::process::CommandExt, path::PathBuf, process::{Child, ChildStdin, Command, Stdio}, time::Duration};
-use windows::Win32::Foundation::RECT;
+use std::{cell::RefCell, io::{BufRead, BufReader, PipeWriter, Write}, os::windows::io::{AsRawHandle, OwnedHandle}, path::PathBuf, time::Duration};
+use windows::Win32::{Foundation::{HANDLE, RECT, WAIT_OBJECT_0}, System::Threading::{CREATE_NO_WINDOW, TerminateProcess, WaitForSingleObject}};
 
-struct Proc { child: Child, out: ChildStdin, turn: u32, lists: bool, shown: u64, rect: (RECT, f32), pids: Vec<u32> }
+struct Proc { child: OwnedHandle, out: PipeWriter, turn: u32, lists: bool, shown: u64, rect: (RECT, f32), pids: Vec<u32> }
 thread_local! { static P: RefCell<(Option<Proc>, u32)> = const { RefCell::new((None, 0)) }; }
 
 #[derive(serde::Deserialize, Default)]
@@ -29,15 +29,25 @@ fn start() -> Result<(), String> {
     if running() { return Ok(()); }
     let exe = exe().ok_or("Brak silnika stron: folder silnik obok Majestic.exe.")?;
     let (gpu, lists) = with(|a| (a.gpu_on, if a.set.ads { ads::paths(a.set.cookies) } else { vec![] }));
-    let mut c = Command::new(exe);
-    c.arg((win::main_hwnd().0 as usize).to_string());
-    c.arg(format!("--profile-path={}", crate::store::dir().join("ladybird").display()));
-    if !gpu { c.arg("--force-cpu-painting"); }
-    for l in &lists { c.arg(format!("--content-blocker-list={}", l.display())); }
-    let log = std::env::var_os("MAJESTIC_LOG").and_then(|p| std::fs::File::create(p).ok()).map_or_else(Stdio::null, Stdio::from);
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log).creation_flags(CREATE_NO_WINDOW).spawn().map_err(|e| format!("Silnik stron nie wstał: {e}"))?;
-    let (Some(out), Some(input)) = (child.stdin.take(), child.stdout.take()) else { return Err("Silnik stron nie odpowiada.".into()) };
+    let key = crate::keys::get()?;
+    let mut args = vec![(win::main_hwnd().0 as usize).to_string(), format!("--profile-path={}", crate::store::dir().join("ladybird").display())];
+    if !gpu { args.push("--force-cpu-painting".into()); }
+    args.extend(lists.iter().map(|l| format!("--content-blocker-list={}", l.display())));
+    let mut env = vec![("MAJESTIC_KLUCZ", "stdin".into())];
+    // Tym łącznik uruchomi Majestic z powrotem, gdyby zamknął go sterownik karty.
+    if let Ok(e) = std::env::current_exe() { env.push(("MAJESTIC_EXE", e.into())); }
+    // Przez to połączenie silnik podpisuje sesje przypięte do tego komputera.
+    let signer = crate::guard::for_engine(key);
+    env.push(("MAJESTIC_PODPIS", signer.as_ref().map_or(0, |h| h.as_raw_handle() as usize).to_string().into()));
+    let failed = |e: std::io::Error| format!("Silnik stron nie wstał: {e}");
+    let log = match std::env::var_os("MAJESTIC_LOG").and_then(|p| std::fs::File::create(p).ok()) { Some(f) => f, None => std::fs::File::options().write(true).open("NUL").map_err(failed)? };
+    let (theirs_in, mut out) = std::io::pipe().map_err(failed)?;
+    let (input, theirs_out) = std::io::pipe().map_err(failed)?;
+    let child = crate::shield::spawn(&exe, &args, &env, [theirs_in.as_raw_handle(), theirs_out.as_raw_handle(), log.as_raw_handle()].map(HANDLE), CREATE_NO_WINDOW).map_err(failed)?;
+    // Końce rur, które dostał łącznik. Otwarte tutaj ukryłyby jego koniec.
+    drop((theirs_in, theirs_out, signer));
+    // Pierwszych 32 bajtów łącznik oczekuje przed uruchomieniem silnika.
+    out.write_all(&key[..]).map_err(|e| format!("Silnik stron nie przyjął klucza: {e}"))?;
     let turn = P.with_borrow_mut(|p| { p.1 += 1; p.0 = Some(Proc { child, out, turn: p.1, lists: !lists.is_empty(), shown: 0, rect: (RECT::default(), 0.0), pids: vec![] }); p.1 });
     std::thread::spawn(move || {
         for l in BufReader::new(input).lines() {
@@ -67,8 +77,19 @@ pub fn stop() {
     if let Some(mut p) = P.with_borrow_mut(|p| p.0.take()) {
         let _ = p.out.write_all(b"{\"c\":\"quit\"}\n");
         drop(p.out);
-        std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(5)); let _ = p.child.kill(); let _ = p.child.wait(); });
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(5)); unsafe { let _ = TerminateProcess(HANDLE(p.child.as_raw_handle()), 1); } });
     }
+}
+/// Zamyka silnik i czeka, aż odda profil następnemu.
+pub fn finish() {
+    let Some(mut p) = P.with_borrow_mut(|p| p.0.take()) else { return };
+    let _ = p.out.write_all(b"{\"c\":\"quit\"}\n");
+    drop(p.out);
+    for _ in 0..30 {
+        if unsafe { WaitForSingleObject(HANDLE(p.child.as_raw_handle()), 0) } == WAIT_OBJECT_0 { return; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    unsafe { let _ = TerminateProcess(HANDLE(p.child.as_raw_handle()), 1); }
 }
 pub fn restart() {
     if !running() { return; }
