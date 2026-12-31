@@ -6,10 +6,14 @@ use windows::{Win32::{Foundation::*, Graphics::Dwm::*, System::{Com::*, DataExch
 /// Pusty fragment belki (piksele okna), za który można przesuwać okno.
 pub static DRAG: [AtomicI32; 3] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
+/// Chowa okno od razu, zanim program skończy zapisywać.
+pub fn vanish() { use windows::Win32::UI::WindowsAndMessaging::*; unsafe { let _ = ShowWindow(main_hwnd(), SW_HIDE); } }
 pub fn main_hwnd() -> HWND { HWND(HWND_MAIN.load(Relaxed) as *mut _) }
 
+/// Okno główne powstało, ale może jeszcze nie być gotowe.
+pub fn found(h: HWND) { HWND_MAIN.store(h.0 as isize, Relaxed); }
 pub fn frame(h: HWND) {
-    HWND_MAIN.store(h.0 as isize, Relaxed);
+    found(h);
     if let Some(mut f) = LOCK.get() { let _ = std::io::Write::write_all(&mut f, (h.0 as isize).to_string().as_bytes()); }
     unsafe {
         let on = 1i32;
@@ -196,6 +200,14 @@ pub fn memory(pids: &[u32]) -> u64 {
         r.ok()?;
         Some(c.PrivateWorkingSetSize as u64)
     }).sum::<u64>() >> 20
+}
+
+/// Zajęta część pamięci RAM komputera, w procentach.
+pub fn ram_used() -> u32 {
+    use windows::Win32::System::SystemInformation::*;
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { let _ = GlobalMemoryStatusEx(&mut m); }
+    m.dwMemoryLoad
 }
 
 /// (zegar, data) po polsku.

@@ -82,7 +82,8 @@ You need 64-bit Windows 11 and a processor with SSE4.2. Majestic is not code-sig
 
 - **Bookmarks bar** with folders, search, and import from Edge or an HTML file exported by any browser.
 - **Password import from Edge:** export passwords to CSV at `edge://settings/autofill/passwords`, open the vault (padlock) and choose *Importuj z Edge*. Then click *Usuń plik CSV z jawnymi hasłami* to delete the unencrypted file.
-- **Private tabs**, sleeping tabs, downloads, history and themes.
+- **Rendered by Direct3D 12**, both the pages and the browser window. Without a graphics card the processor draws them.
+- **Private tabs**, sleeping tabs (after a set time, or only when the computer is short of memory), downloads, history and themes.
 - **Recovery:** an engine crash does not close the browser. If the graphics driver closes Majestic, it comes back with your tabs.
 
 | Shortcut | Action | Shortcut | Action |

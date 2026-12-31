@@ -1,4 +1,4 @@
-//! Powrót Majestic, który zniknął bez pożegnania. Sterownik NVIDIA zamyka programy rysujące przez OpenGL, gdy karta znika.
+//! Powrót Majestic, który zniknął bez pożegnania. Program, który rysuje kartą graficzną, może zniknąć razem z nią, gdy sterownik się zresetuje.
 use std::{ffi::OsString, os::windows::process::CommandExt, process::Command, sync::atomic::{AtomicBool, Ordering::Relaxed}, time::Duration};
 use windows::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*};
 

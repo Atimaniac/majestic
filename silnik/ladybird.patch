@@ -1529,6 +1529,31 @@ index 2c6d66fc..4db061ae 100644
      if (request == "dump-session-history"sv)
          dump_session_history("debug-request"sv, SessionHistoryDumpMode::Always);
      if (request == "dump-site-isolation-process-tree"sv) {
+diff --git a/Services/Compositor/Rust/src/window_server/direct_composition/device.rs b/Services/Compositor/Rust/src/window_server/direct_composition/device.rs
+index f041a1bc..f1b64477 100644
+--- a/Services/Compositor/Rust/src/window_server/direct_composition/device.rs
++++ b/Services/Compositor/Rust/src/window_server/direct_composition/device.rs
+@@ -23,6 +23,8 @@ use windows::Win32::Graphics::DirectComposition::{
+ use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
+ use windows::core::{IUnknown, Interface};
+ 
++const USES_COMPOSITION_TEXTURES: bool = false;
++
+ thread_local! {
+     static D3D11_DEVICE_FOR_COMPOSITION_TEXTURES: OnceCell<Option<ID3D11Device1>> = const { OnceCell::new() };
+     static D3D11_DEVICE_HOLDS_RELEASED_TEXTURES: Cell<bool> = const { Cell::new(false) };
+@@ -101,6 +103,11 @@ fn create_d3d11_device_for_composition_textures(adapter: &IDXGIAdapter1) -> Opti
+ /// Makes the device on the adapter, where it was not made yet, and answers whether the window server can show surfaces
+ /// shared with it as they are.
+ pub(super) fn make_d3d11_device_for_composition_textures(adapter: &IDXGIAdapter1) -> bool {
++    // Majestic: NVIDIA drivers fault on composition textures that go away while a window is resized ("MMU NACK Errors"),
++    // which resets the GPU. Swap chains keep the frames on the GPU as well, at the cost of one copy.
++    if !USES_COMPOSITION_TEXTURES {
++        return false;
++    }
+     D3D11_DEVICE_FOR_COMPOSITION_TEXTURES.with(|device| {
+         device
+             .get_or_init(|| create_d3d11_device_for_composition_textures(adapter))
 diff --git a/Services/Hub/CMakeLists.txt b/Services/Hub/CMakeLists.txt
 index cbefb76a..abb0f511 100644
 --- a/Services/Hub/CMakeLists.txt

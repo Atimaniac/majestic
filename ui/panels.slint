@@ -79,7 +79,8 @@ export component Panel inherits Rectangle {
                 Head { text: "Wydajność"; }
                 Check { text: "Przyspieszanie kartą graficzną"; note: "Działa po ponownym uruchomieniu"; on: root.prefs.gpu; toggled => { root.set-pref("gpu", self.on ? 0 : 1); } }
                 T { text: "Usypiaj karty w tle po:"; height: 20px; }
-                Pick { options: ["1 min", "5 min", "15 min", "Nigdy"]; index: root.prefs.sleep; picked(i) => { root.set-pref("sleep", i); } }
+                Pick { options: ["1 min", "5 min", "15 min", "Nigdy", "Auto"]; index: root.prefs.sleep; picked(i) => { root.set-pref("sleep", i); } }
+                Note { height: 34px; text: "Auto trzyma karty gotowe w pamięci i usypia je dopiero, gdy na komputerze brakuje RAM."; }
                 Btn { text: "Sprawdź kartę graficzną"; clicked => { root.go("about:support"); } }
                 Head { text: "Start i strony"; }
                 Check { text: "Pokazuj pasek zakładek"; note: "Ctrl+Shift+B"; on: root.prefs.bar; toggled => { root.set-pref("bar", self.on ? 0 : 1); } }

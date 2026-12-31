@@ -52,9 +52,17 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    pub fn sleep_secs(&self) -> Option<u64> {
-        [Some(60), Some(300), Some(900), None].get(self.sleep as usize).copied().flatten()
+    /// Po ilu sekundach karta w tle zasypia. Wybór „Auto” usypia dopiero, gdy wolna jest mniej niż jedna czwarta RAM.
+    pub fn sleep_secs(&self, ram_used: u32) -> Option<u64> {
+        [Some(60), Some(300), Some(900), None, (ram_used > 75).then_some(300)].get(self.sleep as usize).copied().flatten()
     }
+}
+#[cfg(test)]
+#[test]
+fn auto_sleep_waits_for_low_memory() {
+    let s = |sleep| Settings { sleep, ..Default::default() };
+    assert_eq!((s(4).sleep_secs(40), s(4).sleep_secs(80)), (None, Some(300)));
+    assert_eq!((s(1).sleep_secs(10), s(3).sleep_secs(99), s(9).sleep_secs(99)), (Some(300), None, None));
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]

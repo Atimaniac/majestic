@@ -1,5 +1,5 @@
 //! Stan przeglądarki: karty, polecenia i połączenie interfejsu z silnikiem.
-use crate::{Account as UiAccount, Item, Main, Prefs, TabInfo, Theme, ads, marks, store::{self, *}, sync, vault::{self, Vault}, wake, web, win};
+use crate::{Account as UiAccount, Item, Main, Prefs, TabInfo, Theme, ads, gpu, marks, store::{self, *}, sync, vault::{self, Vault}, wake, web, win};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
@@ -192,13 +192,20 @@ pub fn fullscreen(on: bool) {
 /// Strona albo cały silnik (None) przestał działać.
 pub fn failed(id: Option<i32>) {
     with(|a| for t in a.tabs.iter_mut().filter(|t| id.is_none_or(|i| t.id == i)) { t.view = 0; t.opening = false; t.loading = false; t.audio = false; });
+    if id.is_none() { cut_downloads(); }
     note("Strona przestała działać. Odśwież ją, żeby wróciła.");
     show_active();
 }
 /// Po celowym restarcie silnika: wczytuje na nowo tylko bieżącą kartę.
 pub fn forget_views() {
+    cut_downloads();
     let id = with(|a| { for t in &mut a.tabs { t.view = 0; t.opening = false; t.loading = false; } a.active });
     activate(id);
+}
+/// Pobierania znikają razem z silnikiem, a następny może użyć tych samych numerów.
+fn cut_downloads() {
+    with(|a| for d in &mut a.downloads { d.op = u64::MAX; if d.state == 0 { d.state = 2; } });
+    show_downloads();
 }
 pub fn download(op: u64, path: &str, got: i64, all: i64, state: i32) {
     let new = with(|a| {
@@ -298,6 +305,7 @@ fn save_marks() {
 fn show_marks() {
     let Some(u) = ui() else { return };
     let width = u.window().size().width as f32 / u.window().scale_factor();
+    let open = u.get_panel() == 6;
     let (bar, dials, all, more, total, on) = with(|a| {
         a.bar_width = width as i32;
         let e = a.bar();
@@ -314,7 +322,8 @@ fn show_marks() {
         let links: Vec<usize> = e.iter().filter(|e| !e.folder).map(|e| e.id).take(16).collect();
         let dials: Vec<Item> = links.into_iter().map(|i| { let n = App::name(&a.marks[i]); a.mark_item(i, &n, &n.chars().next().unwrap_or('?').to_uppercase().to_string()) }).collect();
         let q = a.find_mark.to_lowercase();
-        let hit: Vec<usize> = a.marks.iter().enumerate().filter(|(_, b)| q.is_empty() || b.title.to_lowercase().contains(&q) || b.url.to_lowercase().contains(&q) || b.folder.to_lowercase().contains(&q)).map(|(i, _)| i).collect();
+        // Pełna lista jest tylko w panelu. Bez tego każda zmiana szerokości okna budowałaby ją od nowa.
+        let hit: Vec<usize> = a.marks.iter().enumerate().filter(|(_, b)| open && (q.is_empty() || b.title.to_lowercase().contains(&q) || b.url.to_lowercase().contains(&q) || b.folder.to_lowercase().contains(&q))).map(|(i, _)| i).collect();
         let all: Vec<Item> = hit.into_iter().map(|i| { let (n, f) = (App::name(&a.marks[i]), a.marks[i].folder.clone()); a.mark_item(i, &n, &f) }).collect();
         (bar, dials, all, n < e.len(), a.marks.len(), a.set.bar)
     });
@@ -475,9 +484,11 @@ pub fn act(name: &str, n: i32) {
         "full" => { let on = ui().is_some_and(|u| u.get_fullscreen()); if on && view != 0 { web::tell(view, "unfull"); } fullscreen(!on); }
         "min" => if let Some(u) = ui() { u.window().set_minimized(true); },
         "max" => if let Some(u) = ui() { let m = u.window().is_maximized(); u.window().set_maximized(!m); Timer::single_shot(Duration::from_millis(50), layout); },
-        "quit" => { with(|a| a.save()); let _ = slint::quit_event_loop(); }
+        "quit" => { with(|a| a.save()); win::vanish(); let _ = slint::quit_event_loop(); }
         "panel" => {
             if let Some(u) = ui() { u.set_panel(if u.get_panel() == n { 0 } else { n }); }
+            // Panel otwiera się z pustym polem szukania.
+            with(|a| for f in [&mut a.find_pass, &mut a.find_hist, &mut a.find_mark] { f.clear(); });
             match n { 2 => show_passwords(), 4 => show_history(), 6 => show_marks(), _ => show_prefs() }
         }
         "star" => {
@@ -562,7 +573,7 @@ fn tick() {
     if with(|a| a.vault.idle()) { close_vault("Sejf zamknął się po 5 minutach bez używania."); }
     let idle = with(|a| {
         if a.dirty { a.save(); }
-        let Some(s) = a.set.sleep_secs() else { return vec![] };
+        let Some(s) = a.set.sleep_secs(win::ram_used()) else { return vec![] };
         let act = a.active;
         // Uśpiona karta oddaje całą pamięć i wczytuje się od nowa. Prywatnej nie ruszamy, bo straciłaby sesję.
         a.tabs.iter_mut().filter(|t| t.id != act && t.view != 0 && !t.private && !t.audio && !t.loading && t.used.elapsed().as_secs() >= s).map(|t| { t.opening = false; std::mem::take(&mut t.view) }).collect::<Vec<_>>()
@@ -573,6 +584,7 @@ fn tick() {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    gpu::select()?;
     let u = Main::new()?;
     let set: Settings = store::load("ustawienia.json").unwrap_or_default();
     let model = Rc::new(VecModel::default());
@@ -597,8 +609,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let k = match k.chars().next() { Some('\t') | Some('\u{19}') => "tab".into(), Some('\u{f708}') => "f5".into(), Some('\u{f70e}') => "f11".into(), Some('\u{f702}') => "left".into(), Some('\u{f703}') => "right".into(), _ => k.to_lowercase() };
         match shortcut(&k, c, s, al) { Some((a, n)) => { Timer::single_shot(Duration::ZERO, move || act(a, n)); true } None => false }
     });
-    u.window().on_close_requested(|| { with(|a| a.save()); let _ = slint::quit_event_loop(); slint::CloseRequestResponse::HideWindow });
+    u.window().on_close_requested(|| { with(|a| a.save()); win::vanish(); let _ = slint::quit_event_loop(); slint::CloseRequestResponse::KeepWindowShown });
     show_marks(); show_prefs(); tick();
+    // Okno już istnieje, ale jeszcze się nie pokazało. Silnik wstaje, gdy karta kończy przygotowania.
+    let _ = u.window().set_rendering_notifier(|s, _| if matches!(s, slint::RenderingState::RenderingSetup) {
+        if let Some(h) = ui().and_then(|u| hwnd(&u)) { win::found(h); web::warm(); }
+        gpu::wait();
+    });
     u.show()?;
     Timer::single_shot(Duration::ZERO, start);
     let t = Timer::default();
@@ -606,7 +623,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     slint::run_event_loop()?;
     web::stop();
     store::flush();
-    Ok(())
+    // Bez zwalniania okna i karty: DirectX przerywa program wyjątkiem, gdy karta jeszcze używa zwalnianego bufora.
+    std::process::exit(0)
 }
 /// Zapisuje wszystko, co potrzebne do wznowienia.
 pub fn remember() {
@@ -631,11 +649,14 @@ pub fn outside(urls: &[String]) {
     if let Some(a) = u.next() { go(a); }
     for a in u { if let Some(a) = address(a, 0) { new_tab(&a, false, false); } }
 }
+fn hwnd(u: &Main) -> Option<HWND> {
+    let h = u.window().window_handle();
+    match h.window_handle().ok()?.as_raw() { RawWindowHandle::Win32(w) => Some(HWND(w.hwnd.get() as *mut _)), _ => None }
+}
 fn start() {
     let Some(u) = ui() else { return };
-    let h = u.window().window_handle();
-    let Some(RawWindowHandle::Win32(w)) = h.window_handle().ok().map(|h| h.as_raw()) else { Timer::single_shot(Duration::from_millis(5), start); return };
-    win::frame(HWND(w.hwnd.get() as *mut _));
+    let Some(h) = hwnd(&u) else { Timer::single_shot(Duration::from_millis(5), start); return };
+    win::frame(h);
     win::dark_menus();
     layout();
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
