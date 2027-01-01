@@ -25,7 +25,7 @@ fn endpoint(out: &mut String, module: &str, name: &str, text: &str) {
         writeln!(out, "pub const {}: i32 = {id};", head.trim().to_uppercase()).unwrap();
         let after = &tail[arrow + 3..];
         // Wiadomość z odpowiedzią zajmuje dwa numery: drugi ma odpowiedź.
-        rest = if let Some(r) = after.strip_prefix("> (") { id += 1; r.split_once(')').expect("odpowiedź").1 } else { after.strip_prefix('|').expect("koniec wiadomości") }.trim();
+        rest = if let Some(r) = after.strip_prefix("> ").map(|r| r.trim_start_matches("async ").trim_start_matches("deferred ")).and_then(|r| r.strip_prefix('(')) { id += 1; r.split_once(')').expect("odpowiedź").1 } else { after.strip_prefix('|').expect("koniec wiadomości") }.trim();
     }
     out.push_str("}\n");
 }

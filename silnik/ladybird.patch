@@ -1,17 +1,69 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 5da53620..ce61edd5 100644
+index cc7464c81..9ea14d910 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -3353,6 +3353,7 @@ dependencies = [
+@@ -3519,6 +3519,7 @@ dependencies = [
   "libwebsocket_rust",
   "rustc-demangle",
   "serde_json",
 + "sha2 0.10.9",
   "socket2 0.6.5",
   "tokio",
-  "windows-sys 0.61.2",
+  "webpki-root-certs",
+diff --git a/Libraries/LibCore/Platform/ProcessPriority.cpp b/Libraries/LibCore/Platform/ProcessPriority.cpp
+index 40aa43bd2..95746c9d0 100644
+--- a/Libraries/LibCore/Platform/ProcessPriority.cpp
++++ b/Libraries/LibCore/Platform/ProcessPriority.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <AK/Types.h>
+ #include <LibCore/Platform/ProcessPriority.h>
++#include <LibCore/Process.h>
+ 
+ // Defined in Rust/src/process_priority_ffi.rs.
+ extern "C" i32 core_set_process_in_background(i32 process_id, bool in_background);
+@@ -24,4 +25,19 @@ ErrorOr<void> set_process_in_background(pid_t process_id, RunInBackground in_bac
+ #endif
+ }
+ 
++#if defined(AK_OS_WINDOWS)
++extern "C" i32 core_set_process_handle_in_background(void* process, bool in_background);
++#endif
++
++ErrorOr<void> set_process_in_background(Process const& process, RunInBackground in_background)
++{
++#if defined(AK_OS_WINDOWS)
++    if (auto error = core_set_process_handle_in_background(process.handle().native(), in_background == RunInBackground::Yes); error != 0)
++        return Error::from_windows_error(static_cast<u32>(error));
++    return {};
++#else
++    return set_process_in_background(process.pid(), in_background);
++#endif
++}
++
+ }
+diff --git a/Libraries/LibCore/Platform/ProcessPriority.h b/Libraries/LibCore/Platform/ProcessPriority.h
+index 4e71a8374..0fa2080d0 100644
+--- a/Libraries/LibCore/Platform/ProcessPriority.h
++++ b/Libraries/LibCore/Platform/ProcessPriority.h
+@@ -9,6 +9,7 @@
+ #include <AK/Error.h>
+ #include <AK/Platform.h>
+ #include <LibCore/Export.h>
++#include <LibCore/Forward.h>
+ 
+ namespace Core::Platform {
+ 
+@@ -21,4 +22,7 @@ enum class RunInBackground : bool {
+ // system can hold such a process up for seconds, so nothing should wait for it. Linux ignores this for now.
+ CORE_API ErrorOr<void> set_process_in_background(pid_t, RunInBackground);
+ 
++// Majestic: działa też na procesy, których nie wolno otworzyć po numerze.
++CORE_API ErrorOr<void> set_process_in_background(Process const&, RunInBackground);
++
+ }
 diff --git a/Libraries/LibCore/Process.h b/Libraries/LibCore/Process.h
-index 6376b286..317dd720 100644
+index 6376b2863..317dd7205 100644
 --- a/Libraries/LibCore/Process.h
 +++ b/Libraries/LibCore/Process.h
 @@ -178,6 +178,11 @@ public:
@@ -27,7 +79,7 @@ index 6376b286..317dd720 100644
      static ErrorOr<Process> spawn(StringView path, ReadonlySpan<StringView> arguments);
  
 diff --git a/Libraries/LibCore/ProcessWindows.cpp b/Libraries/LibCore/ProcessWindows.cpp
-index 8b797341..ec3bb6ae 100644
+index 8b7973410..ec3bb6aec 100644
 --- a/Libraries/LibCore/ProcessWindows.cpp
 +++ b/Libraries/LibCore/ProcessWindows.cpp
 @@ -17,8 +17,10 @@
@@ -124,11 +176,58 @@ index 8b797341..ec3bb6ae 100644
 +#pragma const_seg(".CRT$XLM")
 +extern "C" PIMAGE_TLS_CALLBACK const majestic_thread_did_start = Core::thread_did_start;
 +#pragma const_seg()
+diff --git a/Libraries/LibCore/Rust/src/process_priority_ffi.rs b/Libraries/LibCore/Rust/src/process_priority_ffi.rs
+index 20ea8b1df..53f879b37 100644
+--- a/Libraries/LibCore/Rust/src/process_priority_ffi.rs
++++ b/Libraries/LibCore/Rust/src/process_priority_ffi.rs
+@@ -16,6 +16,22 @@ extern "C" fn core_set_process_in_background(process_id: i32, in_background: boo
+     }
+ }
+ 
++/// Majestic: as core_set_process_in_background(), through the handle that made the process. Another program of the user
++/// is not allowed to open the process for this, and neither is this one.
++///
++/// # Safety
++/// `process` must be a live handle to a process.
++#[cfg(windows)]
++#[unsafe(no_mangle)]
++unsafe extern "C" fn core_set_process_handle_in_background(process: *mut std::ffi::c_void, in_background: bool) -> i32 {
++    // SAFETY: The caller keeps the handle open.
++    let process = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(process) };
++    match platform::set_process_handle_in_background(process, in_background) {
++        Ok(()) => 0,
++        Err(error) => error.raw_os_error().unwrap_or(-1),
++    }
++}
++
+ #[cfg(target_vendor = "apple")]
+ mod platform {
+     use std::io;
+@@ -40,7 +56,7 @@ mod platform {
+ #[cfg(windows)]
+ mod platform {
+     use std::io;
+-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++    use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+     use windows_sys::Win32::System::Threading::{
+         BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION,
+@@ -55,7 +71,10 @@ mod platform {
+         }
+         // SAFETY: Nothing else owns the new handle.
+         let process = unsafe { OwnedHandle::from_raw_handle(process) };
++        set_process_handle_in_background(process.as_handle(), in_background)
++    }
+ 
++    pub(super) fn set_process_handle_in_background(process: BorrowedHandle<'_>, in_background: bool) -> io::Result<()> {
+         let priority_class = if in_background {
+             BELOW_NORMAL_PRIORITY_CLASS
+         } else {
 diff --git a/Libraries/LibDNS/Rust/src/resolver/mod.rs b/Libraries/LibDNS/Rust/src/resolver/mod.rs
-index d4cce3bf..d4715122 100644
+index db868c803..1cb5b9cd3 100644
 --- a/Libraries/LibDNS/Rust/src/resolver/mod.rs
 +++ b/Libraries/LibDNS/Rust/src/resolver/mod.rs
-@@ -472,6 +472,10 @@ impl Resolver {
+@@ -474,6 +474,10 @@ impl Resolver {
      // ---- Lookups -----------------------------------------------------------------------------------------------
  
      pub fn matches_system_resolver_domain(&self, name: &str) -> bool {
@@ -140,7 +239,7 @@ index d4cce3bf..d4715122 100644
              .iter()
              .any(|domain| is_within_domain(name, domain))
 diff --git a/Libraries/LibDNS/Rust/src/resolver/tests.rs b/Libraries/LibDNS/Rust/src/resolver/tests.rs
-index 357c5a48..8ac1cac1 100644
+index 9871f7928..326191ef6 100644
 --- a/Libraries/LibDNS/Rust/src/resolver/tests.rs
 +++ b/Libraries/LibDNS/Rust/src/resolver/tests.rs
 @@ -831,6 +831,16 @@ fn local_names_go_to_the_system_resolver_even_with_a_server() {
@@ -161,7 +260,7 @@ index 357c5a48..8ac1cac1 100644
  fn names_within_system_resolver_domains_go_to_the_system_resolver_even_with_a_server() {
      let mut harness = Harness::udp();
 diff --git a/Libraries/LibDatabase/CMakeLists.txt b/Libraries/LibDatabase/CMakeLists.txt
-index b5a70cb9..1f301d06 100644
+index b5a70cb90..1f301d061 100644
 --- a/Libraries/LibDatabase/CMakeLists.txt
 +++ b/Libraries/LibDatabase/CMakeLists.txt
 @@ -2,6 +2,10 @@ set(SOURCES
@@ -176,7 +275,7 @@ index b5a70cb9..1f301d06 100644
  target_link_libraries(LibDatabase PRIVATE LibCore)
  
 diff --git a/Libraries/LibDatabase/Database.cpp b/Libraries/LibDatabase/Database.cpp
-index 1c5d1f0a..c2a63a55 100644
+index ab6f3e383..bd98dc13b 100644
 --- a/Libraries/LibDatabase/Database.cpp
 +++ b/Libraries/LibDatabase/Database.cpp
 @@ -11,6 +11,7 @@
@@ -202,7 +301,7 @@ index 1c5d1f0a..c2a63a55 100644
  }
 diff --git a/Libraries/LibDatabase/Encryption.h b/Libraries/LibDatabase/Encryption.h
 new file mode 100644
-index 00000000..cfef2760
+index 000000000..cfef2760a
 --- /dev/null
 +++ b/Libraries/LibDatabase/Encryption.h
 @@ -0,0 +1,17 @@
@@ -225,7 +324,7 @@ index 00000000..cfef2760
 +}
 diff --git a/Libraries/LibDatabase/EncryptionWindows.cpp b/Libraries/LibDatabase/EncryptionWindows.cpp
 new file mode 100644
-index 00000000..381a754f
+index 000000000..381a754f6
 --- /dev/null
 +++ b/Libraries/LibDatabase/EncryptionWindows.cpp
 @@ -0,0 +1,172 @@
@@ -402,7 +501,7 @@ index 00000000..381a754f
 +
 +}
 diff --git a/Libraries/LibMain/Main.cpp b/Libraries/LibMain/Main.cpp
-index 4c5f0d23..d0fe60c7 100644
+index 4c5f0d231..d0fe60c75 100644
 --- a/Libraries/LibMain/Main.cpp
 +++ b/Libraries/LibMain/Main.cpp
 @@ -10,6 +10,7 @@
@@ -422,20 +521,20 @@ index 4c5f0d23..d0fe60c7 100644
      // Raise the open file limit well above the platform default. Each decoded image is backed by its own shared-memory
      // file descriptor — so a document with thousands of images (or many open tabs) otherwise exhausts the descriptor
 diff --git a/Libraries/LibRequests/RequestControlClient.cpp b/Libraries/LibRequests/RequestControlClient.cpp
-index 2b41862b..21e0f144 100644
+index 97919a2b5..c938ae246 100644
 --- a/Libraries/LibRequests/RequestControlClient.cpp
 +++ b/Libraries/LibRequests/RequestControlClient.cpp
-@@ -74,6 +74,23 @@ void RequestControlClient::client_disconnected(int client_id)
+@@ -53,6 +53,23 @@ void RequestControlClient::detached_websockets_changed(bool has_detached_websock
  }
  
- void RequestControlClient::retrieve_http_cookie(int client_id, u64 request_id, RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id)
+ void RequestControlClient::retrieve_http_cookie(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id, IPC::Reply<String, Optional<ByteString>, Optional<u64>> reply)
 +{
 +    if (!on_prepare_http_cookie)
-+        return answer_http_cookie_request(client_id, request_id, request_type, cookie_request_id, url, partition_context, same_site_context, wants_authorization, authentication_entry_id);
++        return answer_http_cookie_request(client_id, url, partition_context, same_site_context, wants_authorization, authentication_entry_id, move(reply));
 +
-+    on_prepare_http_cookie(client_id, url, partition_context, same_site_context, [weak_this = make_weak_ptr<RequestControlClient>(), client_id, request_id, request_type, cookie_request_id, url, partition_context, same_site_context, wants_authorization, authentication_entry_id] {
++    on_prepare_http_cookie(client_id, url, partition_context, same_site_context, [weak_this = make_weak_ptr<RequestControlClient>(), client_id, url, partition_context, same_site_context, wants_authorization, authentication_entry_id, reply = move(reply)] mutable {
 +        if (auto self = weak_this.strong_ref())
-+            self->answer_http_cookie_request(client_id, request_id, request_type, cookie_request_id, url, partition_context, same_site_context, wants_authorization, authentication_entry_id);
++            self->answer_http_cookie_request(client_id, url, partition_context, same_site_context, wants_authorization, authentication_entry_id, move(reply));
 +    });
 +}
 +
@@ -445,17 +544,17 @@ index 2b41862b..21e0f144 100644
 +        on_device_bound_session_headers(client_id, url, partition_context, registrations, challenges);
 +}
 +
-+void RequestControlClient::answer_http_cookie_request(int client_id, u64 request_id, RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id)
++void RequestControlClient::answer_http_cookie_request(int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id, IPC::Reply<String, Optional<ByteString>, Optional<u64>> reply)
  {
      String cookie;
  
 diff --git a/Libraries/LibRequests/RequestControlClient.h b/Libraries/LibRequests/RequestControlClient.h
-index 76ec626a..e5e95e22 100644
+index 3b9c1e354..fdc3a3df5 100644
 --- a/Libraries/LibRequests/RequestControlClient.h
 +++ b/Libraries/LibRequests/RequestControlClient.h
-@@ -54,6 +54,9 @@ public:
-     Function<void(ByteString const& host, u16 port, ByteString const& fingerprint, CertificateError, ByteString const& details)> on_rejected_certificate;
+@@ -60,6 +60,9 @@ public:
      Function<void(int client_id)> on_client_disconnected;
+     Function<void(bool)> on_detached_websockets_changed;
      Function<String(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext)> on_retrieve_http_cookie;
 +    // Runs the function once the cookies for the request may be retrieved.
 +    Function<void(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext, Function<void()> on_ready)> on_prepare_http_cookie;
@@ -463,17 +562,17 @@ index 76ec626a..e5e95e22 100644
      Function<bool(int client_id, String const& host)> on_look_up_known_hsts_host;
      Function<Optional<Authorization>(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, Optional<u64> entry_id)> on_retrieve_authorization;
      Function<Optional<u64>(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, ByteString const& realm)> on_look_up_authentication_entry;
-@@ -101,6 +104,8 @@ private:
+@@ -89,6 +92,8 @@ private:
      virtual void network_usage(Vector<NetworkUsage> usage, u64 interval_microseconds) override;
      virtual void rejected_certificate(ByteString host, u16 port, ByteString fingerprint, CertificateError, ByteString details) override;
      virtual void client_disconnected(int client_id) override;
 +    virtual void device_bound_session_headers(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, Vector<ByteString> registrations, Vector<ByteString> challenges) override;
-+    void answer_http_cookie_request(int client_id, u64 request_id, RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id);
-     virtual void retrieve_http_cookie(int client_id, u64 request_id, RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id) override;
-     virtual void look_up_known_hsts_host(int client_id, u64 lookup_id, String host) override;
-     virtual void look_up_authentication_entry(int client_id, u64 lookup_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) override;
++    void answer_http_cookie_request(int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id, IPC::Reply<String, Optional<ByteString>, Optional<u64>> reply);
+     virtual void detached_websockets_changed(bool has_detached_websockets) override;
+     virtual void retrieve_http_cookie(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id, IPC::Reply<String, Optional<ByteString>, Optional<u64>> reply) override;
+     virtual void look_up_known_hsts_host(int client_id, String host, IPC::Reply<bool> reply) override;
 diff --git a/Libraries/LibWebView/Application.cpp b/Libraries/LibWebView/Application.cpp
-index 93ec875d..cb10869d 100644
+index 0c7171e3d..3387b9358 100644
 --- a/Libraries/LibWebView/Application.cpp
 +++ b/Libraries/LibWebView/Application.cpp
 @@ -20,6 +20,7 @@
@@ -484,7 +583,7 @@ index 93ec875d..cb10869d 100644
  #include <LibCore/ImmutableBytes.h>
  #include <LibCore/StandardPaths.h>
  #include <LibCore/StatsLog.h>
-@@ -61,6 +62,7 @@
+@@ -63,6 +64,7 @@
  #include <LibWebView/CompositorClient.h>
  #include <LibWebView/CompositorPresentationClient.h>
  #include <LibWebView/CookieJar.h>
@@ -492,7 +591,7 @@ index 93ec875d..cb10869d 100644
  #include <LibWebView/CrashReport.h>
  #include <LibWebView/CrashReportOutbox.h>
  #include <LibWebView/CrashReportStore.h>
-@@ -1714,6 +1716,43 @@ static ErrorOr<IPC::File> create_read_only_file(ReadonlyBytes bytes)
+@@ -1833,6 +1835,43 @@ static ErrorOr<IPC::File> create_read_only_file(ReadonlyBytes bytes)
  #endif
  }
  
@@ -536,7 +635,7 @@ index 93ec875d..cb10869d 100644
  ErrorOr<bool> Application::load_content_blocker_lists()
  {
      auto custom_filters = m_settings->custom_content_blocker_filters();
-@@ -1761,9 +1800,28 @@ ErrorOr<bool> Application::load_content_blocker_lists()
+@@ -1880,9 +1919,28 @@ ErrorOr<bool> Application::load_content_blocker_lists()
  
      // Compiling the rules is the expensive step. Do it once here, so that every process that uses the rules can map the
      // result and read it in place.
@@ -568,25 +667,25 @@ index 93ec875d..cb10869d 100644
  
      m_content_blocker_list_buffer = move(blocker_list_buffer);
      m_compiled_content_blocker_rules = move(compiled_rules_file);
-@@ -3070,6 +3128,7 @@ ErrorOr<void> Application::launch_services()
+@@ -3165,6 +3223,7 @@ ErrorOr<void> Application::launch_services()
              else if (m_settings->restore_previous_session())
                  previous_session_cookies = CookieJar::PreviousSessionCookies::Restore;
              m_default_session->cookie_jar = TRY(CookieJar::create(database, previous_session_cookies));
-+            m_default_session->device_bound_sessions = TRY(DeviceBoundSessions::create(database));
++            m_default_session->device_bound_sessions = TRY(DeviceBoundSessions::create(*m_default_session, database));
          } else {
              m_default_session->cookie_jar = CookieJar::create();
          }
-@@ -3110,6 +3169,9 @@ ErrorOr<void> Application::launch_services()
+@@ -3205,6 +3264,9 @@ ErrorOr<void> Application::launch_services()
          m_download_store = DownloadStore::create_disabled();
      }
  
 +    if (!m_default_session->device_bound_sessions)
-+        m_default_session->device_bound_sessions = DeviceBoundSessions::create(IsPrivate::No);
++        m_default_session->device_bound_sessions = DeviceBoundSessions::create(*m_default_session);
 +
      m_default_session->cookie_jar->set_on_cookie_change([](HTTP::Cookie::Cookie const& cookie, CookieChange change) {
          ExtensionCookies::cookie_did_change(cookie, change, IsPrivate::No);
      });
-@@ -3772,6 +3834,19 @@ void Application::configure_request_server_control_client(Requests::RequestContr
+@@ -3993,6 +4055,19 @@ void Application::configure_request_server_control_client(Requests::RequestContr
              session->hsts_store->store_policy(url.host()->get<String>(), *hsts_policy);
      };
  
@@ -606,7 +705,7 @@ index 93ec875d..cb10869d 100644
      control_client.on_retrieve_http_cookie = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context) -> String {
          auto session = session_of_client(client_id);
          if (!session)
-@@ -4353,6 +4428,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
+@@ -4541,6 +4616,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
  
      if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {
          m_default_session->cookie_jar->expire_cookies_accessed_since(options.since);
@@ -614,7 +713,7 @@ index 93ec875d..cb10869d 100644
          m_default_session->storage_jar->remove_items_accessed_since(options.since);
          m_default_session->hsts_store->remove_policies_observed_since(options.since);
          m_default_session->authentication_store.remove_entries_created_since(options.since);
-@@ -4363,6 +4439,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
+@@ -4551,6 +4627,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
  
          if (auto private_session = m_private_session.strong_ref()) {
              private_session->cookie_jar->expire_cookies_accessed_since(options.since);
@@ -624,7 +723,7 @@ index 93ec875d..cb10869d 100644
              private_session->authentication_store.remove_entries_created_since(options.since);
 diff --git a/Libraries/LibWebView/BrowsingRules.cpp b/Libraries/LibWebView/BrowsingRules.cpp
 new file mode 100644
-index 00000000..f73a8e10
+index 000000000..f73a8e10e
 --- /dev/null
 +++ b/Libraries/LibWebView/BrowsingRules.cpp
 @@ -0,0 +1,186 @@
@@ -816,7 +915,7 @@ index 00000000..f73a8e10
 +}
 diff --git a/Libraries/LibWebView/BrowsingRules.h b/Libraries/LibWebView/BrowsingRules.h
 new file mode 100644
-index 00000000..fa9dc45a
+index 000000000..fa9dc45af
 --- /dev/null
 +++ b/Libraries/LibWebView/BrowsingRules.h
 @@ -0,0 +1,26 @@
@@ -847,30 +946,30 @@ index 00000000..fa9dc45a
 +
 +}
 diff --git a/Libraries/LibWebView/BrowsingSession.cpp b/Libraries/LibWebView/BrowsingSession.cpp
-index 0f6dec7c..7ae553ca 100644
+index a536d4d40..639ac7d03 100644
 --- a/Libraries/LibWebView/BrowsingSession.cpp
 +++ b/Libraries/LibWebView/BrowsingSession.cpp
-@@ -9,6 +9,7 @@
+@@ -10,6 +10,7 @@
  #include <LibWebView/BlobURLStore.h>
  #include <LibWebView/BrowsingSession.h>
  #include <LibWebView/CookieJar.h>
 +#include <LibWebView/DeviceBoundSessions.h>
- #include <LibWebView/ExtensionDownloads.h>
- #include <LibWebView/FetchController.h>
  #include <LibWebView/FileSystemStore.h>
-@@ -51,6 +52,7 @@ NonnullRefPtr<BrowsingSession> BrowsingSession::create(IsPrivate is_private)
+ #include <LibWebView/HSTSStore.h>
+ #include <LibWebView/IndexedDBRegistry.h>
+@@ -73,6 +74,7 @@ NonnullRefPtr<BrowsingSession> BrowsingSession::create(IsPrivate is_private)
  
      if (is_private == IsPrivate::Yes) {
          session->cookie_jar = CookieJar::create(IsPrivate::Yes);
-+        session->device_bound_sessions = DeviceBoundSessions::create(IsPrivate::Yes);
++        session->device_bound_sessions = DeviceBoundSessions::create(*session);
          session->storage_jar = StorageJar::create();
          session->blob_url_store = make<BlobURLStore>();
          if (auto store = FileSystemStore::create_temporary(); store.is_error())
 diff --git a/Libraries/LibWebView/BrowsingSession.h b/Libraries/LibWebView/BrowsingSession.h
-index b2a05d9b..f4704176 100644
+index 2b893268f..db1009ebb 100644
 --- a/Libraries/LibWebView/BrowsingSession.h
 +++ b/Libraries/LibWebView/BrowsingSession.h
-@@ -50,6 +50,7 @@ public:
+@@ -56,6 +56,7 @@ public:
  
      // NB: Null for the ordinary session until Application fills these in during startup.
      OwnPtr<CookieJar> cookie_jar;
@@ -879,20 +978,27 @@ index b2a05d9b..f4704176 100644
      OwnPtr<IndexedDBStore> indexed_db_store;
      OwnPtr<BlobURLStore> blob_url_store;
 diff --git a/Libraries/LibWebView/CMakeLists.txt b/Libraries/LibWebView/CMakeLists.txt
-index ebd584d3..7cd774b8 100644
+index e12964cab..29125bcea 100644
 --- a/Libraries/LibWebView/CMakeLists.txt
 +++ b/Libraries/LibWebView/CMakeLists.txt
-@@ -67,6 +67,8 @@ set(SOURCES
-     HistoryStore.cpp
-     HostDisplay.cpp
-     HybridSession.cpp
+@@ -22,6 +22,7 @@ set(SOURCES
+     CanonicalTraversable.cpp
+     CanonicalWindow.cpp
+     BrowserProcess.cpp
 +    BrowsingRules.cpp
+     CompositorClient.cpp
+     CompositorPresentationClient.cpp
+     CookieJar.cpp
+@@ -33,6 +34,7 @@ set(SOURCES
+     DisplayCaptureManager.cpp
+     DownloadRequestContext.cpp
+     DownloadStore.cpp
 +    DeviceBoundSessions.cpp
-     HSTSStore.cpp
-     ImageDecoderControlClient.cpp
-     ImageDecoderManager.cpp
+     Extension.cpp
+     ExtensionActions.cpp
+     ExtensionBackgroundPage.cpp
 diff --git a/Libraries/LibWebView/CookieJar.h b/Libraries/LibWebView/CookieJar.h
-index 3a8a1a8b..0c35a52b 100644
+index 3a8a1a8b9..0c35a52bc 100644
 --- a/Libraries/LibWebView/CookieJar.h
 +++ b/Libraries/LibWebView/CookieJar.h
 @@ -12,6 +12,7 @@
@@ -914,10 +1020,10 @@ index 3a8a1a8b..0c35a52b 100644
  
 diff --git a/Libraries/LibWebView/DeviceBoundSessions.cpp b/Libraries/LibWebView/DeviceBoundSessions.cpp
 new file mode 100644
-index 00000000..d9f35773
+index 000000000..2c754e4a9
 --- /dev/null
 +++ b/Libraries/LibWebView/DeviceBoundSessions.cpp
-@@ -0,0 +1,828 @@
+@@ -0,0 +1,841 @@
 +/*
 + * Copyright (c) 2026-present, the Majestic developers.
 + *
@@ -930,6 +1036,7 @@ index 00000000..d9f35773
 +#include <AK/JsonObject.h>
 +#include <AK/JsonValue.h>
 +#include <AK/StringBuilder.h>
++#include <AK/Utf8View.h>
 +#include <LibCore/EventLoop.h>
 +#include <LibCore/Timer.h>
 +#include <LibDatabase/Database.h>
@@ -1143,7 +1250,7 @@ index 00000000..d9f35773
 +    Database::StatementID select { 0 };
 +};
 +
-+ErrorOr<NonnullOwnPtr<DeviceBoundSessions>> DeviceBoundSessions::create(Database::Database& database)
++ErrorOr<NonnullOwnPtr<DeviceBoundSessions>> DeviceBoundSessions::create(BrowsingSession& browsing_session, Database::Database& database)
 +{
 +    auto migrations = to_array<Database::Migration>({
 +        {
@@ -1163,22 +1270,22 @@ index 00000000..d9f35773
 +        },
 +    });
 +    if (TRY(database.migrate("DeviceBoundSessions"sv, migrations, Database::MigrationMode::Apply)) != Database::MigrationOutcome::Success)
-+        return create(IsPrivate::No);
++        return create(browsing_session);
 +
 +    auto storage = make<PersistedStorage>(NonnullRefPtr { database });
 +    storage->insert = TRY(database.prepare_statement("INSERT OR REPLACE INTO DeviceBoundSessions (site, id, destination, instructions, challenge, key, last_used) VALUES (?, ?, ?, ?, ?, ?, ?);"sv));
 +    storage->remove = TRY(database.prepare_statement("DELETE FROM DeviceBoundSessions WHERE site = ? AND id = ?;"sv));
 +    storage->select = TRY(database.prepare_statement("SELECT destination, instructions, challenge, key, last_used FROM DeviceBoundSessions;"sv));
-+    return adopt_own(*new DeviceBoundSessions { move(storage), IsPrivate::No });
++    return adopt_own(*new DeviceBoundSessions { move(storage), browsing_session });
 +}
 +
-+NonnullOwnPtr<DeviceBoundSessions> DeviceBoundSessions::create(IsPrivate is_private)
++NonnullOwnPtr<DeviceBoundSessions> DeviceBoundSessions::create(BrowsingSession& browsing_session)
 +{
-+    return adopt_own(*new DeviceBoundSessions { nullptr, is_private });
++    return adopt_own(*new DeviceBoundSessions { nullptr, browsing_session });
 +}
 +
-+DeviceBoundSessions::DeviceBoundSessions(OwnPtr<PersistedStorage> storage, IsPrivate is_private)
-+    : m_is_private(is_private)
++DeviceBoundSessions::DeviceBoundSessions(OwnPtr<PersistedStorage> storage, BrowsingSession& browsing_session)
++    : m_browsing_session(browsing_session)
 +    , m_storage(move(storage))
 +{
 +    if (!m_storage)
@@ -1410,7 +1517,7 @@ index 00000000..d9f35773
 +    exchange->on_response = move(on_response);
 +    m_own_requests.append(url);
 +
-+    auto finish = [weak_this = make_weak_ptr<DeviceBoundSessions>(), url, exchange](Optional<Response> response) {
++    auto finish = [weak_this = make_weak_ptr<DeviceBoundSessions>(), url, exchange, with_cookies](Optional<Response> response) {
 +        auto on_response = move(exchange->on_response);
 +        if (!on_response)
 +            return;
@@ -1419,13 +1526,25 @@ index 00000000..d9f35773
 +        if (!weak_this)
 +            return;
 +        weak_this->m_own_requests.remove_first_matching([&](auto const& other) { return other == url; });
++        if (with_cookies && response.has_value()) {
++            for (auto const& header : *response->headers) {
++                if (!header.name.equals_ignoring_ascii_case("Set-Cookie"sv) || !Utf8View { header.value }.validate())
++                    continue;
++                if (auto cookie = HTTP::Cookie::parse_cookie(url, header.value); cookie.has_value())
++                    weak_this->m_browsing_session.cookie_jar->set_cookie(url, *cookie, HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
++            }
++        }
 +        on_response(move(response));
 +    };
 +
 +    headers.append({ "User-Agent"sv, Web::default_user_agent });
-+    if (auto client = Application::request_server_client(m_is_private); !client.is_error()) {
-+        exchange->request = client.value()->start_request(method, url, HTTP::Cookie::SameSiteContext::same_site(), *HTTP::HeaderList::create(move(headers)), {}, HTTP::CacheMode::NoStore,
-+            with_cookies ? HTTP::Cookie::IncludeCredentials::Yes : HTTP::Cookie::IncludeCredentials::No);
++    // RequestServer nie dostaje ciasteczek dla zapytań samej przeglądarki, więc czyta je i zapisuje ta klasa.
++    if (with_cookies) {
++        if (auto cookie = m_browsing_session.cookie_jar->get_cookie(url, HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site()); !cookie.is_empty())
++            headers.append({ "Cookie"sv, cookie.to_byte_string() });
++    }
++    if (auto client = Application::request_server_client(m_browsing_session); !client.is_error()) {
++        exchange->request = client.value()->start_request(method, url, HTTP::Cookie::SameSiteContext::same_site(), *HTTP::HeaderList::create(move(headers)), {}, HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No);
 +    }
 +    if (!exchange->request) {
 +        Core::deferred_invoke([finish] { finish({}); });
@@ -1748,10 +1867,10 @@ index 00000000..d9f35773
 +}
 diff --git a/Libraries/LibWebView/DeviceBoundSessions.h b/Libraries/LibWebView/DeviceBoundSessions.h
 new file mode 100644
-index 00000000..1e5522e9
+index 000000000..6f7f8d2c1
 --- /dev/null
 +++ b/Libraries/LibWebView/DeviceBoundSessions.h
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,120 @@
 +/*
 + * Copyright (c) 2026-present, the Majestic developers.
 + *
@@ -1794,8 +1913,8 @@ index 00000000..1e5522e9
 +    // Połączenie z programem, który trzyma klucze: strażnikiem albo oknem Majestic. Bez niego sesje nie powstają.
 +    static void set_signer(Core::Handle);
 +
-+    static ErrorOr<NonnullOwnPtr<DeviceBoundSessions>> create(Database::Database&);
-+    static NonnullOwnPtr<DeviceBoundSessions> create(IsPrivate);
++    static ErrorOr<NonnullOwnPtr<DeviceBoundSessions>> create(BrowsingSession&, Database::Database&);
++    static NonnullOwnPtr<DeviceBoundSessions> create(BrowsingSession&);
 +    ~DeviceBoundSessions();
 +
 +    // Nagłówki Secure-Session-Registration i Secure-Session-Challenge odpowiedzi.
@@ -1849,7 +1968,7 @@ index 00000000..1e5522e9
 +    };
 +    using OnResponse = Function<void(Optional<Response>)>;
 +
-+    DeviceBoundSessions(OwnPtr<PersistedStorage>, IsPrivate);
++    DeviceBoundSessions(OwnPtr<PersistedStorage>, BrowsingSession&);
 +
 +    Session* find(URL::URL const&, StringView id);
 +    void store_challenges(URL::URL const&, StringView header);
@@ -1863,7 +1982,8 @@ index 00000000..1e5522e9
 +    void prepare_next(WeakPtr<CookieJar>, URL::URL, Optional<HTTP::Cookie::PartitionContext>, HTTP::Cookie::SameSiteContext, Vector<String> deferred, Function<void()> on_ready);
 +    void send(ByteString method, URL::URL const&, Vector<HTTP::Header>, bool with_cookies, OnResponse);
 +
-+    IsPrivate m_is_private { IsPrivate::No };
++    // Sesja jest właścicielem tego obiektu.
++    BrowsingSession& m_browsing_session;
 +    OwnPtr<PersistedStorage> m_storage;
 +    HashMap<String, Vector<NonnullRefPtr<Session>>> m_sessions;
 +    // Adresy zapytań, które ta klasa sama wysłała i których odpowiedzi sama czyta.
@@ -1872,19 +1992,19 @@ index 00000000..1e5522e9
 +
 +}
 diff --git a/Libraries/LibWebView/Forward.h b/Libraries/LibWebView/Forward.h
-index aa9522ee..6c4f8ab9 100644
+index 50353c842..70ca04621 100644
 --- a/Libraries/LibWebView/Forward.h
 +++ b/Libraries/LibWebView/Forward.h
-@@ -40,6 +40,7 @@ class CaptureAuthorizer;
+@@ -43,6 +43,7 @@ class CaptureAuthorizer;
  class CompositorClient;
  class CompositorPresentationClient;
  class CookieJar;
 +class DeviceBoundSessions;
  class DefaultBrowser;
+ class DisplayCaptureManager;
  class DownloadStore;
- class Extension;
 diff --git a/Libraries/LibWebView/HSTSStore.cpp b/Libraries/LibWebView/HSTSStore.cpp
-index 55d08d44..b362ef15 100644
+index 9e1306ec7..95ea34714 100644
 --- a/Libraries/LibWebView/HSTSStore.cpp
 +++ b/Libraries/LibWebView/HSTSStore.cpp
 @@ -9,6 +9,7 @@
@@ -1906,7 +2026,7 @@ index 55d08d44..b362ef15 100644
  
  void HSTSStore::remove_policies_observed_since(UnixDateTime since)
 diff --git a/Libraries/LibWebView/HelperProcess.cpp b/Libraries/LibWebView/HelperProcess.cpp
-index 4acd879d..8176a6cb 100644
+index dd624ce98..bc99b810f 100644
 --- a/Libraries/LibWebView/HelperProcess.cpp
 +++ b/Libraries/LibWebView/HelperProcess.cpp
 @@ -20,6 +20,7 @@
@@ -1914,10 +2034,10 @@ index 4acd879d..8176a6cb 100644
  #include <LibCore/Process.h>
  #include <LibCore/System.h>
 +#include <LibCore/Environment.h>
+ #include <LibGfx/Font/FontService.h>
  #include <LibSandbox/ConnectBroker.h>
  #include <LibSandbox/Sandbox.h>
- #include <LibURL/Parser.h>
-@@ -725,6 +726,10 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
+@@ -778,6 +779,10 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
  
      auto sandbox_policy = RequestServer::sandbox_policy(request_server_options.certificates, substituted_files, disk_cache_directory.map([](auto const& directory) -> StringView { return directory; }));
  
@@ -1929,7 +2049,7 @@ index 4acd879d..8176a6cb 100644
      TRY(launch_helper_process("ladybird-net"sv, move(arguments), sandbox_policy, is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<Process> {
          auto [process, new_client] = TRY(Process::spawn<Requests::RequestControlClient>(ProcessType::RequestServer, options, capture_output));
 diff --git a/Libraries/LibWebView/NavigationLoader.cpp b/Libraries/LibWebView/NavigationLoader.cpp
-index 0dc43cd9..f5b0dc89 100644
+index e7a7f6222..98de7adad 100644
 --- a/Libraries/LibWebView/NavigationLoader.cpp
 +++ b/Libraries/LibWebView/NavigationLoader.cpp
 @@ -22,6 +22,7 @@
@@ -1940,7 +2060,7 @@ index 0dc43cd9..f5b0dc89 100644
  #include <LibWebView/CanonicalBrowsingContext.h>
  #include <LibWebView/CanonicalBrowsingContextGroup.h>
  #include <LibWebView/CanonicalDocument.h>
-@@ -435,6 +436,10 @@ void NavigationLoader::hand_off_to_external_software(URL::URL const& url, URL::O
+@@ -450,6 +451,10 @@ void NavigationLoader::hand_off_to_external_software(URL::URL const& url, URL::O
  void NavigationLoader::report_navigation_failed(URL::URL const& url)
  {
      m_has_reported_navigation_failed = true;
@@ -1952,7 +2072,7 @@ index 0dc43cd9..f5b0dc89 100644
          bidi->navigation_failed(*m_navigable, { .id = m_request.navigation_id, .status = WebDriverBiDi::NavigationStatusType::Canceled, .url = url });
      }
 diff --git a/Libraries/LibWebView/Process.cpp b/Libraries/LibWebView/Process.cpp
-index a1635211..7f053d5e 100644
+index 191cc5722..8e3451b15 100644
 --- a/Libraries/LibWebView/Process.cpp
 +++ b/Libraries/LibWebView/Process.cpp
 @@ -140,6 +140,8 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
@@ -1965,10 +2085,10 @@ index a1635211..7f053d5e 100644
      // libpulse reads these to find the audio server, and the Browser uses them to decide which server the audio
      // clients may connect to.
 diff --git a/Libraries/LibWebView/ViewImplementation.cpp b/Libraries/LibWebView/ViewImplementation.cpp
-index 2c6d66fc..4db061ae 100644
+index e3cea237a..8b865d2d0 100644
 --- a/Libraries/LibWebView/ViewImplementation.cpp
 +++ b/Libraries/LibWebView/ViewImplementation.cpp
-@@ -3699,6 +3699,11 @@ ContentBlockingSnapshot ViewImplementation::content_blocking_snapshot() const
+@@ -4098,6 +4098,11 @@ ContentBlockingSnapshot ViewImplementation::content_blocking_snapshot() const
  
  void ViewImplementation::debug_request(ByteString const& request, ByteString const& argument)
  {
@@ -1980,8 +2100,44 @@ index 2c6d66fc..4db061ae 100644
      if (request == "dump-session-history"sv)
          dump_session_history("debug-request"sv, SessionHistoryDumpMode::Always);
      if (request == "dump-site-isolation-process-tree"sv) {
+diff --git a/Libraries/LibWebView/WebContentClient.cpp b/Libraries/LibWebView/WebContentClient.cpp
+index bd5161971..e81478eed 100644
+--- a/Libraries/LibWebView/WebContentClient.cpp
++++ b/Libraries/LibWebView/WebContentClient.cpp
+@@ -516,12 +516,21 @@ bool WebContentClient::may_run_in_background() const
+     return true;
+ }
+ 
++// Majestic: nasze procesy są zamknięte przed otwarciem po numerze, więc Hub używa uchwytu, który dostał przy ich starcie.
++static ErrorOr<void> set_renderer_in_background(pid_t pid, Core::Platform::RunInBackground in_background)
++{
++    auto process = Application::the().find_process(pid);
++    if (!process.has_value() || !process->core_process().has_value())
++        return Error::from_string_literal("The process is gone");
++    return Core::Platform::set_process_in_background(*process->core_process(), in_background);
++}
++
+ void WebContentClient::did_change_activity()
+ {
+     // NB: This process raises the other one, as one in the background may not get to run for long enough to raise itself.
+     if (m_runs_in_background && is_open()) {
+         // NB: If this fails, the next change tries again.
+-        if (auto result = Core::Platform::set_process_in_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
++        if (auto result = set_renderer_in_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
+             warnln("Could not take WebContent process {} out of the background: {}", pid(), result.error());
+         else
+             m_runs_in_background = false;
+@@ -556,7 +565,7 @@ void WebContentClient::run_in_background_if_possible()
+     }
+     // NB: Where this fails, it may still have done a part of its work, which has to be undone later.
+     m_runs_in_background = true;
+-    if (auto result = Core::Platform::set_process_in_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
++    if (auto result = set_renderer_in_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
+         warnln("Could not put WebContent process {} in the background: {}", pid(), result.error());
+ }
+ 
 diff --git a/Services/Compositor/Rust/src/window_server/direct_composition/device.rs b/Services/Compositor/Rust/src/window_server/direct_composition/device.rs
-index f041a1bc..f1b64477 100644
+index 5f6255dbe..47f321915 100644
 --- a/Services/Compositor/Rust/src/window_server/direct_composition/device.rs
 +++ b/Services/Compositor/Rust/src/window_server/direct_composition/device.rs
 @@ -23,6 +23,8 @@ use windows::Win32::Graphics::DirectComposition::{
@@ -1994,19 +2150,19 @@ index f041a1bc..f1b64477 100644
      static D3D11_DEVICE_FOR_COMPOSITION_TEXTURES: OnceCell<Option<ID3D11Device1>> = const { OnceCell::new() };
      static D3D11_DEVICE_HOLDS_RELEASED_TEXTURES: Cell<bool> = const { Cell::new(false) };
 @@ -101,6 +103,11 @@ fn create_d3d11_device_for_composition_textures(adapter: &IDXGIAdapter1) -> Opti
- /// Makes the device on the adapter, where it was not made yet, and answers whether the window server can show surfaces
+ /// Makes the device on the adapter, where it was not made yet. Answers none where the window server cannot show surfaces
  /// shared with it as they are.
- pub(super) fn make_d3d11_device_for_composition_textures(adapter: &IDXGIAdapter1) -> bool {
+ pub(super) fn make_d3d11_device_for_composition_textures(adapter: &IDXGIAdapter1) -> Option<ID3D11Device1> {
 +    // Majestic: NVIDIA drivers fault on composition textures that go away while a window is resized ("MMU NACK Errors"),
 +    // which resets the GPU. Swap chains keep the frames on the GPU as well, at the cost of one copy.
 +    if !USES_COMPOSITION_TEXTURES {
-+        return false;
++        return None;
 +    }
      D3D11_DEVICE_FOR_COMPOSITION_TEXTURES.with(|device| {
          device
              .get_or_init(|| create_d3d11_device_for_composition_textures(adapter))
 diff --git a/Services/Hub/CMakeLists.txt b/Services/Hub/CMakeLists.txt
-index cbefb76a..abb0f511 100644
+index 9fe0a9f4b..59a8aac87 100644
 --- a/Services/Hub/CMakeLists.txt
 +++ b/Services/Hub/CMakeLists.txt
 @@ -30,7 +30,7 @@ add_executable(Hub ${SOURCES})
@@ -2019,40 +2175,45 @@ index cbefb76a..abb0f511 100644
  if (WIN32)
      ladybird_windows_bin(Hub CONSOLE)
 diff --git a/Services/Hub/Operations.cpp b/Services/Hub/Operations.cpp
-index f6ccedba..72a48327 100644
+index 9ad72272e..d747fdb58 100644
 --- a/Services/Hub/Operations.cpp
 +++ b/Services/Hub/Operations.cpp
-@@ -19,6 +19,7 @@
+@@ -18,6 +18,7 @@
  #include <LibRequests/Request.h>
  #include <LibRequests/RequestClient.h>
  #include <LibWebCommon/Loader/UserAgent.h>
 +#include <LibWebView/BrowsingRules.h>
  #include <LibWebView/BrowsingSession.h>
+ #include <LibWebView/CanonicalTraversable.h>
  #include <LibWebView/CrashReportStore.h>
- #include <LibWebView/DefaultBrowser.h>
-@@ -728,6 +729,12 @@ void hub_update_settings(u64 change_id, Arguments::UpdateSettings& arguments)
-     if (changes.is_error() || !changes.value().is_object())
-         return;
+@@ -737,6 +738,15 @@ void hub_window_did_report(Arguments::WindowDidReport& arguments)
  
+ void hub_update_settings(u64 change_id, Arguments::UpdateSettings& arguments)
+ {
++    auto changes = JsonValue::from_string(arguments.changes_json);
 +    // Majestic: zasady, których Ladybird nie ma w swoich ustawieniach.
-+    if (auto rules = changes.value().as_object().get_object("majestic"sv); rules.has_value()) {
-+        WebView::BrowsingRules::apply(*rules);
-+        return;
++    if (!changes.is_error() && changes.value().is_object()) {
++        if (auto rules = changes.value().as_object().get_object("majestic"sv); rules.has_value()) {
++            WebView::BrowsingRules::apply(*rules);
++            return;
++        }
 +    }
 +
      // NB: This process owns the settings, so what the UI did not change stays as it is here, however old its copy is.
-     auto settings = Application::settings().serialize_json();
-     WebView::Settings::apply_changes(settings.as_object(), changes.value().as_object());
+     hub_applying_settings(&ConnectionFromUI::the()->service(), change_id);
+     Application::settings().apply_changes(arguments.changes_json);
 diff --git a/Services/Hub/main.cpp b/Services/Hub/main.cpp
-index 64164532..43059c5c 100644
+index f2a6f66f2..90431ec6f 100644
 --- a/Services/Hub/main.cpp
 +++ b/Services/Hub/main.cpp
-@@ -9,9 +9,12 @@
+@@ -9,11 +9,14 @@
  #include <Hub/HubRustFFI.h>
  #include <Hub/LaunchArguments.h>
  #include <Hub/Proxies.h>
 +#include <LibCore/Process.h>
  #include <LibCore/GeolocationProvider.h>
+ #include <LibCore/Platform/TaskRole.h>
+ #include <LibCore/Platform/ThreadQoS.h>
  #include <LibCore/System.h>
 +#include <LibDatabase/Encryption.h>
  #include <LibMain/Main.h>
@@ -2060,7 +2221,7 @@ index 64164532..43059c5c 100644
  #include <LibWebView/BrowserProcess.h>
  #if defined(AK_OS_WINDOWS)
  #    include <AK/Windows.h>
-@@ -53,10 +56,15 @@ static ErrorOr<Core::Handle> take_ui_pipe(Optional<pid_t> ui_pid)
+@@ -57,10 +60,15 @@ static ErrorOr<Core::Handle> take_ui_pipe(Optional<pid_t> ui_pid)
  {
      if (!ui_pid.has_value())
          return Error::from_string_literal("The UI did not tell the Hub its process");
@@ -2080,7 +2241,7 @@ index 64164532..43059c5c 100644
  
      WebView::Application::handle_broker_server().add_child(ui_process_handle, TRY(Core::take_inherited_handle("ui-handle-broker"sv)));
      return Core::take_inherited_handle("ipc"sv);
-@@ -73,6 +81,27 @@ void* hub_take_ui_pipe(Process* process)
+@@ -77,6 +85,27 @@ void* hub_take_ui_pipe(Process* process)
  }
  #endif
  
@@ -2108,8 +2269,8 @@ index 64164532..43059c5c 100644
  static void install_ui_proxies(Application& application)
  {
      // NB: Translation on macOS needs the UI's run loop.
-@@ -106,6 +135,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
-     MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+@@ -121,6 +150,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
+         warnln("Unable to let the ScreenCaptureServer use what the Hub makes for it: {}", result.error());
  #endif
      AK::set_rich_debug_enabled(true);
 +#if defined(AK_OS_WINDOWS)
@@ -2122,20 +2283,20 @@ index 64164532..43059c5c 100644
      Hub::FFI::Process process { .arguments = arguments };
      auto launch = Hub::LaunchArguments::inspect(arguments.strings.slice(1));
 diff --git a/Services/RequestServer/RequestServerControlClient.ipc b/Services/RequestServer/RequestServerControlClient.ipc
-index e76df4eb..a8a6bffa 100644
+index 7581c5e6d..71002f713 100644
 --- a/Services/RequestServer/RequestServerControlClient.ipc
 +++ b/Services/RequestServer/RequestServerControlClient.ipc
-@@ -20,6 +20,8 @@ endpoint RequestServerControlClient
+@@ -39,6 +39,8 @@ endpoint RequestServerControlClient
      // wants_authorization: whether the request also sends stored HTTP authentication credentials, which are those of
      // the authentication entry if there is one, and those that cover the URL otherwise.
-     retrieve_http_cookie(int client_id, u64 request_id, ::RequestServer::RequestType request_type, u64 cookie_request_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id) =|
+     retrieve_http_cookie(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id) => async (String cookie, Optional<ByteString> authorization, Optional<u64> authentication_entry_id)
 +    // The Secure-Session-Registration and Secure-Session-Challenge headers of a response that may use cookies.
 +    device_bound_session_headers(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, Vector<ByteString> registrations, Vector<ByteString> challenges) =|
-     look_up_known_hsts_host(int client_id, u64 lookup_id, String host) =|
-     look_up_authentication_entry(int client_id, u64 lookup_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) =|
-     prompt_for_credentials(int client_id, u64 prompt_id, u64 page_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) =|
+     look_up_known_hsts_host(int client_id, String host) => async (bool is_known)
+     look_up_authentication_entry(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) => async (Optional<u64> entry_id)
+     prompt_for_credentials(int client_id, u64 page_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm) => async (Optional<u64> entry_id)
 diff --git a/Services/RequestServer/Rust/Cargo.toml b/Services/RequestServer/Rust/Cargo.toml
-index 9ca6666c..c09189d4 100644
+index 4ed1a04a7..9887b6a54 100644
 --- a/Services/RequestServer/Rust/Cargo.toml
 +++ b/Services/RequestServer/Rust/Cargo.toml
 @@ -25,6 +25,7 @@ liburl_rust = { path = "../../../Libraries/LibURL/Rust" }
@@ -2146,8 +2307,11 @@ index 9ca6666c..c09189d4 100644
  socket2 = "0.6"
  tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
  
-@@ -37,6 +38,7 @@ windows-sys = { version = "0.61", features = [
-     "Win32_Security_Cryptography",
+@@ -35,8 +36,10 @@ windows-sys = { version = "0.61", features = [
+     "Wdk_Storage_FileSystem",
+     "Win32_Foundation",
+     "Win32_Networking_WinSock",
++    "Win32_Security_Cryptography",
      "Win32_Storage_FileSystem",
      "Win32_System_IO",
 +    "Win32_System_Memory",
@@ -2155,10 +2319,10 @@ index 9ca6666c..c09189d4 100644
      "Win32_System_SystemInformation",
      "Win32_System_Threading",
 diff --git a/Services/RequestServer/Rust/src/aia.rs b/Services/RequestServer/Rust/src/aia.rs
-index db31bfbc..c647c210 100644
+index defa9d547..eac7d11d2 100644
 --- a/Services/RequestServer/Rust/src/aia.rs
 +++ b/Services/RequestServer/Rust/src/aia.rs
-@@ -332,29 +332,64 @@ fn verification_failure(
+@@ -345,29 +345,64 @@ fn verification_failure(
      failure
  }
  
@@ -2230,7 +2394,7 @@ index db31bfbc..c647c210 100644
  
          #[cfg(target_os = "macos")]
          {
-@@ -364,7 +399,7 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
+@@ -377,7 +412,7 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
              if collector.checks_host_name.get() {
                  failure.add_system_verdict(leaf, &intermediates);
                  if failure.errors.is_none() {
@@ -2239,7 +2403,7 @@ index db31bfbc..c647c210 100644
                  }
              } else {
                  let certificates = std::iter::once(leaf)
-@@ -377,7 +412,7 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
+@@ -390,7 +425,7 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
                          rejection: failure.into_rejection(fingerprint),
                          certificates,
                      }));
@@ -2248,7 +2412,7 @@ index db31bfbc..c647c210 100644
              }
          }
      }
-@@ -396,13 +431,13 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
+@@ -409,13 +444,13 @@ fn apply_certificate_exception(context: &VerificationContext<'_>, result: c_int,
      {
          // curl checks SSL_get_verify_result() after the handshake, which reports the error left on the context.
          context.set_error(X509_V_OK);
@@ -2264,21 +2428,21 @@ index db31bfbc..c647c210 100644
  }
  
  /// Records any deferred system verification errors. Call this after curl rejects the certificate.
-@@ -488,16 +523,22 @@ fn verify(context: &mut VerificationContext<'_>, collector: Option<&AiaCollector
-     }
+@@ -502,16 +537,21 @@ fn verify(context: &mut VerificationContext<'_>, collector: Option<&AiaCollector
  
      // Reverification needs the fetched intermediates before they are removed from the context.
--    let (mut result, accepted_by_exception) = context.with_additional_untrusted(&untrusted, |context| {
-+    let (mut result, verdict) = context.with_additional_untrusted(&untrusted, |context| {
-         let result = context.verify();
--        let accepted_by_exception =
--            site_collector.is_some_and(|collector| apply_certificate_exception(context, result, collector));
--        (result, accepted_by_exception)
+     let intermediates = crate::tls::intermediates_of_system();
+-    let ((mut result, accepted_by_exception), missing_issuer_urls) =
+-        intermediates.verify(context, &untrusted, |context, result| {
+-            let accepted_by_exception =
+-                site_collector.is_some_and(|collector| apply_certificate_exception(context, result, collector));
+-            (result, accepted_by_exception)
++    let ((mut result, verdict), missing_issuer_urls) = intermediates.verify(context, &untrusted, |context, result| {
 +        let verdict = site_collector.map_or(Verdict::Unchanged, |collector| {
 +            apply_certificate_exception(context, result, collector)
-+        });
+         });
 +        (result, verdict)
-     });
++    });
      drop(untrusted);
 +    let accepted_by_exception = verdict == Verdict::Accepted;
      if accepted_by_exception {
@@ -2292,10 +2456,10 @@ index db31bfbc..c647c210 100644
      let checks_host_name = site_collector.is_some_and(|collector| collector.checks_host_name.get());
  
 diff --git a/Services/RequestServer/Rust/src/lib.rs b/Services/RequestServer/Rust/src/lib.rs
-index 40ade028..0a17a599 100644
+index 0565b7ec4..0bb9f5ce4 100644
 --- a/Services/RequestServer/Rust/src/lib.rs
 +++ b/Services/RequestServer/Rust/src/lib.rs
-@@ -33,12 +33,18 @@ mod pipe;
+@@ -37,11 +37,17 @@ mod pipe;
  mod request;
  mod resource_substitution;
  mod response_body_filter;
@@ -2308,26 +2472,16 @@ index 40ade028..0a17a599 100644
  mod stats_log;
  #[cfg(target_os = "macos")]
  mod system_trust_macos;
- #[cfg(windows)]
-+mod system_trust_verdict_windows;
 +#[cfg(windows)]
- mod system_trust_windows;
++mod system_trust_verdict_windows;
  mod tls;
  
+ mod websocket;
 diff --git a/Services/RequestServer/Rust/src/openssl.rs b/Services/RequestServer/Rust/src/openssl.rs
-index 2fc64fe3..d1d260a2 100644
+index 6b9a14ca0..8ed069be8 100644
 --- a/Services/RequestServer/Rust/src/openssl.rs
 +++ b/Services/RequestServer/Rust/src/openssl.rs
-@@ -216,7 +216,7 @@ impl CertificateRef<'_> {
-     }
- 
-     /// The certificate's DER encoding.
--    #[cfg(target_os = "macos")]
-+    #[cfg(any(target_os = "macos", windows))]
-     pub fn to_der(self) -> Option<Vec<u8>> {
-         let mut der = std::ptr::null_mut();
-         // SAFETY: The certificate is alive, and is encoded into memory that OpenSSL allocates and that is freed here,
-@@ -424,7 +424,7 @@ impl VerificationContext<'_> {
+@@ -517,7 +517,7 @@ impl VerificationContext<'_> {
      }
  
      /// The certificates that the verification may build its chain with, but that it does not trust.
@@ -2337,38 +2491,22 @@ index 2fc64fe3..d1d260a2 100644
          // SAFETY: The context is alive, and its untrusted certificates stay as they are while it is borrowed.
          unsafe { CertificateStack::from_ptr(X509_STORE_CTX_get0_untrusted(self.as_ptr())) }
 diff --git a/Services/RequestServer/Rust/src/openssl_sys.rs b/Services/RequestServer/Rust/src/openssl_sys.rs
-index 1b94d3dd..f2ecd311 100644
+index 24aea4de7..c3cf5d461 100644
 --- a/Services/RequestServer/Rust/src/openssl_sys.rs
 +++ b/Services/RequestServer/Rust/src/openssl_sys.rs
-@@ -124,6 +124,7 @@ pub const X509_V_ERR_CERT_NOT_YET_VALID: c_int = 9;
+@@ -126,6 +126,7 @@ pub const X509_V_ERR_CERT_NOT_YET_VALID: c_int = 9;
  pub const X509_V_ERR_CERT_HAS_EXPIRED: c_int = 10;
  pub const X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: c_int = 18;
  pub const X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN: c_int = 19;
 +pub const X509_V_ERR_CERT_REVOKED: c_int = 23;
  pub const X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: c_int = 20;
  pub const X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE: c_int = 21;
- pub const X509_V_ERR_CERT_UNTRUSTED: c_int = 27;
-@@ -240,10 +241,14 @@ unsafe extern "C" {
- }
- 
- // Used only by the macOS system trust support.
--#[cfg(target_os = "macos")]
-+#[cfg(any(target_os = "macos", windows))]
- unsafe extern "C" {
-     pub fn i2d_X509(certificate: *const X509, output: *mut *mut c_uchar) -> c_int;
-     pub fn CRYPTO_free(memory: *mut c_void, file: *const c_char, line: c_int);
-+}
-+
-+#[cfg(target_os = "macos")]
-+unsafe extern "C" {
-     pub fn X509_cmp_current_time(time: *const ASN1_TIME) -> c_int;
-     pub fn X509_get0_notBefore(certificate: *const X509) -> *const ASN1_TIME;
-     pub fn X509_get0_notAfter(certificate: *const X509) -> *const ASN1_TIME;
+ pub const X509_V_ERR_INVALID_PURPOSE: c_int = 26;
 diff --git a/Services/RequestServer/Rust/src/request.rs b/Services/RequestServer/Rust/src/request.rs
-index ff5650c1..c29d3009 100644
+index 3871b8794..1a178c4a3 100644
 --- a/Services/RequestServer/Rust/src/request.rs
 +++ b/Services/RequestServer/Rust/src/request.rs
-@@ -1905,6 +1905,30 @@ impl Request {
+@@ -1891,6 +1891,30 @@ impl Request {
              }
          }
  
@@ -2401,7 +2539,7 @@ index ff5650c1..c29d3009 100644
          // grammar specified in Section 6.1, and there are no underlying secure transport errors or warnings, the UA
 diff --git a/Services/RequestServer/Rust/src/revocation.rs b/Services/RequestServer/Rust/src/revocation.rs
 new file mode 100644
-index 00000000..40d4b8ce
+index 000000000..40d4b8cea
 --- /dev/null
 +++ b/Services/RequestServer/Rust/src/revocation.rs
 @@ -0,0 +1,150 @@
@@ -2557,7 +2695,7 @@ index 00000000..40d4b8ce
 +}
 diff --git a/Services/RequestServer/Rust/src/revocation_list.rs b/Services/RequestServer/Rust/src/revocation_list.rs
 new file mode 100644
-index 00000000..112bafcf
+index 000000000..112bafcff
 --- /dev/null
 +++ b/Services/RequestServer/Rust/src/revocation_list.rs
 @@ -0,0 +1,315 @@
@@ -2878,7 +3016,7 @@ index 00000000..112bafcf
 +}
 diff --git a/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs b/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs
 new file mode 100644
-index 00000000..b78b6ed1
+index 000000000..b78b6ed1b
 --- /dev/null
 +++ b/Services/RequestServer/Rust/src/system_trust_verdict_windows.rs
 @@ -0,0 +1,110 @@

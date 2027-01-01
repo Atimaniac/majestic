@@ -8,7 +8,7 @@ const HELP: &str = "Polecenia:
   zbierz <Build/release Ladybirda> <folder silnik>       kopiuje potrzebne pliki silnika
   portable <Majestic.exe> <folder silnik> <folder Microsoft.VC143.CRT> <źródła Ladybirda> <plik zip>
   program <Majestic.exe> <majestic-straznik.exe> <folder silnik> <folder Microsoft.VC143.CRT> <źródła Ladybirda> <pusty folder>   pliki dla instalator.iss";
-const SERVICES: [&str; 11] = ["hub", "probe", "gpu", "net", "render", "image", "media", "video", "audio", "camera", "webrtc"];
+const SERVICES: [&str; 12] = ["hub", "probe", "gpu", "net", "render", "image", "media", "video", "audio", "camera", "webrtc", "screen"];
 const RUNTIME: [&str; 4] = ["msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
 
 fn repo() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("repozytorium").into() }

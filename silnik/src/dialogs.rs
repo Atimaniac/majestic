@@ -184,7 +184,7 @@ mod tests {
     use super::*;
     #[test]
     fn menu_depends_on_what_is_under_the_mouse() {
-        let of = |editable, selected, link: Option<&str>, image: Option<&str>| rows(&Menu { at: Point::default(), editable, selected, link: link.map(Into::into), image: image.map(Into::into) }).into_iter().map(|r| r.map(|r| r.0)).collect::<Vec<_>>();
+        let of = |editable, selected, link: Option<&str>, image: Option<&str>| rows(&Menu { id: 0, at: Point::default(), editable, selected, link: link.map(Into::into), image: image.map(Into::into) }).into_iter().map(|r| r.map(|r| r.0)).collect::<Vec<_>>();
         use Choice::*;
         assert_eq!(of(false, false, None, None), [Some(Back), Some(Forward), Some(Reload), Some(All)]);
         assert_eq!(of(false, true, None, None), [Some(Copy), Some(All)]);

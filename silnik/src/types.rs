@@ -155,13 +155,15 @@ pub struct Pointer { pub id: i32, pub kind: u8, pub w: f64, pub h: f64, pub pres
 #[derive(Encode, Decode, Clone, Debug)]
 pub struct Gesture { pub id: u64, pub lasts: bool, pub step: u64, pub left_to_ui: bool }
 
+/// Numer w WebView::TabIndicator.
+pub const PLAYING_AUDIO: u8 = 0;
 /// Stan karty (Hub::ViewState).
 #[derive(Decode)]
 pub struct ViewState {
-    _url: Url, pub url: Url, pub title: Utf16String, _handle: Utf8String, pub loading: bool,
+    _url: Url, pub url: Url, _first: Option<Url>, _extension: Option<Url>, pub title: Utf16String, _handle: Utf8String, pub loading: bool,
     _crash: P<(bool, Utf8String, bool)>, _report: P<(Option<ByteString>, Option<Utf8String>)>,
     pub zoom: f64, _host: Utf8String, _pid: i32, _flags: P<[bool; 4]>, pub back: bool, pub fwd: bool, _more: P<[bool; 3]>,
-    _targets: Vec<Target>, _target: Option<Utf8String>, _quality: bool, pub blocking: Blocking, _input: Input, _mute: i32, pub audio: bool, _uses: P<[bool; 3]>, _color: u32, _site: Option<Origin>, _rows: Vec<P<(u8, Option<u8>, bool, bool)>>,
+    _targets: Vec<Target>, _target: Option<Utf8String>, _quality: bool, pub blocking: Blocking, _input: Input, _mute: i32, pub indicators: Vec<u8>, _shared: Vec<P<(u8, Utf8String)>>, _color: u32, _site: Option<Origin>, _rows: Vec<P<(u8, Option<u8>, bool, bool)>>,
 }
 #[derive(Decode)]
 struct Target { _language: Utf8String, _flags: P<[bool; 4]>, _download: Vec<Utf8String> }
@@ -200,19 +202,15 @@ impl Decode for Select {
 }
 
 /// To, czego potrzebuje menu pod prawym przyciskiem.
-pub struct Menu { pub at: Point, pub editable: bool, pub selected: bool, pub link: Option<String>, pub image: Option<String> }
+pub struct Menu { pub id: u64, pub at: Point, pub editable: bool, pub selected: bool, pub link: Option<String>, pub image: Option<String> }
 impl Decode for Menu {
     const MIN_ENCODED_SIZE: usize = 1;
     fn decode(d: &mut Decoder<'_>) -> Res<Self> {
-        let (kind, at, editable) = (d.decode::<u8>()?, d.decode()?, d.decode()?);
-        let selected = d.decode::<Option<Utf8String>>()?.is_some();
-        d.decode::<Option<Lookup>>()?;
+        let (id, kind, at, editable, selected) = (d.decode()?, d.decode::<u8>()?, d.decode()?, d.decode()?, d.decode()?);
+        d.decode::<P<(Option<Utf8String>, Option<Lookup>)>>()?;
         d.decode::<P<(Point, Option<Utf16String>, Vec<Utf16String>, bool, bool)>>()?;
-        let link = d.decode::<bool>()?.then(|| d.decode::<Url>()).transpose()?.map(|u| u.0);
-        // Obraz stoi za całym opisem linku. Gdy opisu nie da się przejść, menu ma sam link.
-        let past = link.is_none() || navigation_rest(d).is_ok();
-        let image = (kind == 2 && past).then(|| d.decode::<Option<Url>>().ok().flatten()).flatten().map(|u| u.0);
-        Ok(Self { at, editable, selected, link, image })
+        let (link, image) = (d.decode::<Option<Url>>()?.map(|u| u.0), d.decode::<Option<Url>>()?.filter(|_| kind == 2).map(|u| u.0));
+        Ok(Self { id, at, editable, selected, link, image })
     }
 }
 #[derive(Decode)]
@@ -239,15 +237,15 @@ fn navigation_rest(d: &mut Decoder<'_>) -> Res<()> {
     d.decode::<P<(bool, u32, bool)>>()?;
     if d.decode::<bool>()? {
         d.decode::<Settings>()?;
-        if d.decode::<u8>()? == 0 { d.decode::<Url>()?; }
+        if d.decode::<u8>()? == 0 { d.decode::<P<(Url, Url)>>()?; }
         d.decode::<P<(Origin, bool, Policies, bool)>>()?;
     }
     d.decode::<P<(Policies, bool, bool)>>()?;
-    d.decode::<P<(Origin, Url, Option<u64>)>>()?;
+    d.decode::<P<(Origin, Url)>>()?;
     Ok(())
 }
 
-const ROLES: &str = "Accent Base BaseText Black Blue Button ButtonText ColorSchemeBackground ColorSchemeForeground Cyan Green Gutter InactiveSelection LightSelection DarkSelection Link Magenta PlaceholderText Red Selection SyntaxComment SyntaxControlKeyword SyntaxIdentifier SyntaxKeyword SyntaxNumber SyntaxOperator SyntaxPreprocessorStatement SyntaxPunctuation SyntaxString SyntaxType ThreedShadow1 Tooltip TooltipText White Window Yellow";
+const ROLES: &str = "Accent Base BaseText Black Blue Button ButtonText ColorSchemeBackground ColorSchemeForeground Cyan Green Gutter InactiveSelection LightSelection DarkSelection Link Magenta PlaceholderText Red Selection ThreedShadow1 Tooltip TooltipText White Window Yellow";
 fn color(s: &str) -> Option<u32> {
     if let Some(h) = s.strip_prefix('#') {
         let n = u32::from_str_radix(h, 16).ok()?;
@@ -304,6 +302,6 @@ mod tests {
     fn colors_and_clipping() {
         assert_eq!((color("#88c"), color("#3daee980"), color("white"), color("nic")), (Some(0xff8888cc), Some(0x803daee9), Some(0xffffffff), None));
         assert_eq!(Rect { x: -5, y: 2, w: 20, h: 100 }.clip(Size { w: 10, h: 10 }), Rect { x: 0, y: 2, w: 10, h: 8 });
-        assert_eq!(ROLES.split(' ').count(), 36);
+        assert_eq!(ROLES.split(' ').count(), 26);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "majestic-silnik"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 description = "Łącznik Majestic z Ladybirdem"
 publish = false

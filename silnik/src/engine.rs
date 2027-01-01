@@ -1,7 +1,7 @@
 //! Rozmowa z Hubem: polecenia Majestic zamienia na wiadomości, a wiadomości Huba na zdarzenia dla Majestic.
 use crate::{dialogs, emit, hub, types::*, window};
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
-use libipc_rust::{Arrival, Attachment, Connection, Decode, DecodeError, Decoder, DispatchError, DispatchStatus, Dispatcher, Encode, EncodeError, Encoder, Endpoint, EndpointMessage, SyncMessage, transport::OutgoingPayload, transport_windows::{DescriptorKind, OwnedDescriptor}, wire::{ByteString, EncodedMessage, File, Utf8String, Utf16String, decode_message_header}};
+use libipc_rust::{Arrival, Connection, Decode, DecodeError, Decoder, ChannelEnd, DispatchError, DispatchStatus, Dispatcher, Encode, EncodeError, Encoder, Endpoint, EndpointMessage, MessageHeader, ReplyTo, SyncMessage, transport::OutgoingPayload, transport_windows::{DescriptorKind, OwnedDescriptor, ReceivedMessage}, wire::{ABANDONED_REQUEST_MESSAGE_ID, ByteString, EncodedMessage, File, Utf8String, Utf16String}};
 use serde_json::{Value, json};
 use std::{collections::{HashMap, HashSet}, os::windows::io::IntoRawHandle, path::Path, sync::Arc};
 
@@ -14,14 +14,20 @@ pub enum Call { Arrived(Arrival), Command(Value), Key(KeyEvent), Mouse(MouseEven
 pub struct Client;
 impl Endpoint for Client {
     const MAGIC: u32 = client::MAGIC;
-    type Message = (Vec<u8>, Vec<Attachment>);
+    type End = ChannelEnd<{ client::MAGIC }>;
+    type Message = ReceivedMessage;
     type Handler = Engine;
-    fn decode(b: &[u8], a: Vec<Attachment>) -> Result<Self::Message, DecodeError> { Ok((b.to_vec(), a)) }
-    fn handle(e: &mut Engine, (b, a): Self::Message) -> Result<Option<EncodedMessage>, DispatchError> {
-        let mut d = Decoder::new(&b, a);
-        let (_, id) = decode_message_header(&mut d)?;
+    fn decode(m: ReceivedMessage) -> Result<Self::Message, DecodeError> { Ok(m) }
+    fn handle(e: &mut Engine, mut m: Self::Message, _: ReplyTo) -> Result<Option<EncodedMessage>, DispatchError> {
+        let a = std::mem::take(&mut m.attachments);
+        let mut d = Decoder::new(m.bytes(), a);
+        let h: MessageHeader = d.decode()?;
+        let to = To { id: h.message_id, request: h.request_id };
         // Jedna niezrozumiała wiadomość nie powinna zabierać użytkownikowi wszystkich kart.
-        if let Err(x) = e.receive(id, &mut d) { eprintln!("Majestic: wiadomość Huba {id} jest niezrozumiała: {x:?}"); }
+        if let Err(x) = e.receive(to, &mut d) {
+            eprintln!("Majestic: wiadomość Huba {} jest niezrozumiała: {x:?}", to.id);
+            e.abandon(to);
+        }
         Ok(None)
     }
     fn peer_disconnected(_: &mut Engine) {
@@ -32,12 +38,17 @@ impl Endpoint for Client {
 pub struct Server;
 impl Endpoint for Server {
     const MAGIC: u32 = server::MAGIC;
+    type End = ChannelEnd<{ server::MAGIC }>;
     type Message = ();
     type Handler = ();
-    fn decode(_: &[u8], _: Vec<Attachment>) -> Result<(), DecodeError> { Ok(()) }
-    fn handle(_: &mut (), _: ()) -> Result<Option<EncodedMessage>, DispatchError> { Ok(None) }
+    fn decode(_: ReceivedMessage) -> Result<(), DecodeError> { Ok(()) }
+    fn handle(_: &mut (), _: (), _: ReplyTo) -> Result<Option<EncodedMessage>, DispatchError> { Ok(None) }
     fn peer_disconnected(_: &mut ()) {}
 }
+
+/// Dokąd wysłać odpowiedź na pytanie Huba: numer wiadomości i numer pytania (0, gdy Hub na nic nie czeka).
+#[derive(Clone, Copy)]
+pub struct To { id: i32, request: u64 }
 
 /// Pytanie, na które Hub odpowiada. Odpowiedź ma numer o jeden większy.
 struct Ask<T, const ID: i32>(Fields, std::marker::PhantomData<T>);
@@ -65,6 +76,7 @@ struct Any;
 impl Decode for Any { const MIN_ENCODED_SIZE: usize = 0; fn decode(_: &mut Decoder<'_>) -> Res<Self> { Ok(Self) } }
 
 macro_rules! post { ($e:expr, $id:ident $(, $v:expr)*) => { $e.post(server::$id, |_e| { $(_e.encode(&$v)?;)* Ok(()) }) } }
+macro_rules! reply { ($e:expr, $to:expr $(, $v:expr)*) => { $e.reply($to, |_e| { $(_e.encode(&$v)?;)* Ok(()) }) } }
 
 /// Bufory klatek jednej karty bez karty graficznej (odpowiednik WebView::PageBackingStores).
 #[derive(Default)]
@@ -138,11 +150,22 @@ impl Engine {
         self.hub.request(Ask::<T, ID>(f, std::marker::PhantomData)).inspect_err(|e| eprintln!("Majestic: Hub nie odpowiedział: {e:?}")).ok().map(|a| a.0)
     }
     pub fn post(&self, id: i32, f: impl FnOnce(&mut Encoder) -> Result<(), EncodeError>) {
+        self.send(MessageHeader { endpoint_magic: server::MAGIC, message_id: id, request_id: 0 }, f);
+    }
+    /// Odpowiedź na pytanie Huba ma numer o jeden większy niż pytanie.
+    pub fn reply(&self, to: To, f: impl FnOnce(&mut Encoder) -> Result<(), EncodeError>) {
+        if !self.send(MessageHeader { endpoint_magic: client::MAGIC, message_id: to.id + 1, request_id: to.request }, f) { self.abandon(to); }
+    }
+    /// Mówi Hubowi, że odpowiedzi nie będzie. Bez tego strona czekałaby na nią bez końca.
+    fn abandon(&self, to: To) {
+        if to.request != 0 { self.send(MessageHeader { endpoint_magic: client::MAGIC, message_id: ABANDONED_REQUEST_MESSAGE_ID, request_id: to.request }, |_| Ok(())); }
+    }
+    fn send(&self, h: MessageHeader, f: impl FnOnce(&mut Encoder) -> Result<(), EncodeError>) -> bool {
         let mut e = Encoder::new();
-        let r = e.encode(&server::MAGIC).and_then(|_| e.encode(&id)).and_then(|_| f(&mut e));
-        if let Err(x) = r { eprintln!("Majestic: nie udało się zapisać wiadomości {id}: {x:?}"); return; }
+        if let Err(x) = e.encode(&h).and_then(|_| f(&mut e)) { eprintln!("Majestic: nie udało się zapisać wiadomości {}: {x:?}", h.message_id); return false; }
         let (b, a) = e.finish();
         let _ = self.hub.post_encoded(OutgoingPayload::Owned(b), a);
+        true
     }
     /// Wykonuje pracę z kolejki. Fałsz kończy program.
     pub fn take(&mut self, c: Call) -> bool {
@@ -249,13 +272,14 @@ impl Engine {
         }
         true
     }
-    fn load(&self, v: u64, u: Url) { post!(self, VIEW_LOAD, v, Some(u), 0u8); }
+    fn load(&self, v: u64, u: Url) { post!(self, VIEW_LOAD, v, u, 0u8); }
 
     fn state(&self, v: u64, s: ViewState) {
-        emit(json!({"e": "state", "v": v, "url": s.url.0, "title": s.title.to_string_lossy(), "loading": s.loading, "back": s.back, "fwd": s.fwd, "audio": s.audio, "zoom": s.zoom, "blocked": s.blocking.resources.len()}));
+        emit(json!({"e": "state", "v": v, "url": s.url.0, "title": s.title.to_string_lossy(), "loading": s.loading, "back": s.back, "fwd": s.fwd, "audio": s.indicators.contains(&PLAYING_AUDIO), "zoom": s.zoom, "blocked": s.blocking.resources.len()}));
     }
-    fn receive(&mut self, id: i32, d: &mut Decoder<'_>) -> Res<()> {
+    fn receive(&mut self, to: To, d: &mut Decoder<'_>) -> Res<()> {
         use client::*;
+        let id = to.id;
         let open = |u: &Url, active: bool, private: bool| emit(json!({"e": "open", "v": 0, "url": u.0, "active": active, "private": private}));
         let simple = |e: &str, v: u64| emit(json!({"e": e, "v": v}));
         match id {
@@ -263,7 +287,7 @@ impl Engine {
             VIEW_STATE_CHANGED => { let v = d.decode()?; self.state(v, d.decode()?); }
             VIEW_TITLE_CHANGE => { let (v, t): (u64, Utf16String) = (d.decode()?, d.decode()?); emit(json!({"e": "title", "v": v, "title": t.to_string_lossy()})); }
             VIEW_URL_CHANGE => { let (v, u): (u64, Url) = (d.decode()?, d.decode()?); emit(json!({"e": "url", "v": v, "url": u.0})); }
-            VIEW_LOAD_START => simple("start", d.decode()?),
+            VIEW_NAVIGATION_LOAD_START => simple("start", d.decode()?),
             VIEW_LOAD_FINISH => simple("done", d.decode()?),
             VIEW_LINK_HOVER => { let (v, u): (u64, Url) = (d.decode()?, d.decode()?); emit(json!({"e": "hover", "v": v, "url": u.0})); }
             VIEW_LINK_UNHOVER => emit(json!({"e": "hover", "v": d.decode::<u64>()?, "url": ""})),
@@ -340,15 +364,8 @@ impl Engine {
             }
             VIEW_CURSOR_CHANGE => { let (v, k): (u64, u8) = (d.decode()?, d.decode()?); if v == self.shown { window::cursor(if k == 0 { d.decode()? } else { 0 }); } }
 
-            // Wejście, którego strona nie obsłużyła
+            // Klawisz, którego strona nie obsłużyła. Cofanie przyciskami myszy i powiększanie kółkiem robi sam Hub.
             VIEW_FINISH_HANDLING_KEY_EVENT => { let (v, _, k): (u64, u64, KeyEvent) = (d.decode()?, d.decode()?, d.decode()?); self.unhandled_key(v, &k); }
-            VIEW_FINISH_HANDLING_MOUSE_EVENT => {
-                let (v, _, m, r): (u64, u64, MouseEvent, i32) = (d.decode()?, d.decode()?, d.decode()?, d.decode()?);
-                // 1 i 3: obsłużone albo wstrzymane przez stronę.
-                if r == 1 || r == 3 { return Ok(()); }
-                if m.kind == MOUSE_WHEEL && m.modifiers & window::CTRL != 0 { if m.dy < 0.0 { post!(self, VIEW_ZOOM_IN, v) } else { post!(self, VIEW_ZOOM_OUT, v) } }
-                if m.kind == MOUSE_UP && (m.button == window::BACK || m.button == window::FORWARD) { post!(self, VIEW_TRAVERSE_THE_HISTORY_BY_DELTA, v, if m.button == window::BACK { -1i32 } else { 1 }); }
-            }
 
             // Schowek
             APP_SET_CLIPBOARD_TEXT => { let (t, k): (Utf8String, u8) = (d.decode()?, d.decode()?); if k == 0 { window::set_clipboard(&text(&t)); } }
@@ -359,16 +376,16 @@ impl Engine {
                 let t: ByteString = d.decode()?;
                 if text(&name) == "text/plain" { window::set_clipboard(&bytes(&t)); }
             },
-            APP_READ_CLIPBOARD_TEXT => { let r: u64 = d.decode()?; post!(self, ANSWER_CLIPBOARD_TEXT, r, Utf16String::from(window::clipboard().as_str())); }
-            APP_READ_CLIPBOARD_ITEM => { let r: u64 = d.decode()?; post!(self, ANSWER_CLIPBOARD_ITEM, r, 1u32, *"text/plain", 0u8, window::clipboard()); }
+            APP_READ_CLIPBOARD_TEXT => reply!(self, to, Utf16String::from(window::clipboard().as_str())),
+            APP_READ_CLIPBOARD_ITEM => reply!(self, to, 1u32, *"text/plain", 0u8, window::clipboard()),
 
             // Pobieranie
-            APP_ASK_USER_FOR_DOWNLOAD_PATH => { let (r, f): (u64, ByteString) = (d.decode()?, d.decode()?); post!(self, ANSWER_DOWNLOAD_PATH, r, Some(download_path(&bytes(&f)))); }
+            APP_ASK_USER_FOR_DOWNLOAD_PATH => { let f: ByteString = d.decode()?; reply!(self, to, Some(download_path(&bytes(&f)))); }
             DOWNLOAD_ADDED | DOWNLOAD_UPDATED => {
                 let x: Download = d.decode()?;
                 emit(json!({"e": "download", "v": 0, "id": x.id, "path": bytes(&x.path), "got": x.got, "all": x.all.unwrap_or(0), "st": match x.status { 2 => 1, 3 | 4 => 2, _ => 0 }}));
             }
-            _ => return self.question(id, d),
+            _ => return self.question(to, d),
         }
         Ok(())
     }
@@ -388,38 +405,44 @@ impl Engine {
         }
     }
     /// Pytania strony. Każde musi dostać odpowiedź, inaczej strona stanie.
-    fn question(&mut self, id: i32, d: &mut Decoder<'_>) -> Res<()> {
+    fn question(&mut self, to: To, d: &mut Decoder<'_>) -> Res<()> {
         use client::*;
-        let wide = |s: Utf16String| s.to_string_lossy();
-        match id {
-            VIEW_REQUEST_ALERT => { let (v, t): (u64, Utf16String) = (d.decode()?, d.decode()?); dialogs::alert(wide(t), move |e| post!(e, VIEW_ALERT_CLOSED, v)); }
-            VIEW_REQUEST_CONFIRM => { let (v, t): (u64, Utf16String) = (d.decode()?, d.decode()?); dialogs::confirm(wide(t), dialogs::Kind::Ok, move |e, ok| post!(e, VIEW_CONFIRM_CLOSED, v, ok)); }
+        // Komunikat zawsze mówi, od kogo jest, żeby strona nie mogła udawać Majestic albo innej strony.
+        let said = |d: &mut Decoder<'_>| -> Res<String> {
+            let (_, o, t): (u64, Origin, Utf16String) = (d.decode()?, d.decode()?, d.decode()?);
+            Ok(format!("{}\n\n{}", if o.0 == "null" { "Komunikat strony:".into() } else { format!("Komunikat strony {}:", o.0) }, t.to_string_lossy()))
+        };
+        match to.id {
+            VIEW_REQUEST_ALERT => dialogs::alert(said(d)?, move |e| reply!(e, to)),
+            VIEW_REQUEST_CONFIRM => dialogs::confirm(said(d)?, dialogs::Kind::Ok, move |e, ok| reply!(e, to, ok)),
             VIEW_REQUEST_PROMPT => {
-                let (v, t, x): (u64, Utf16String, Utf16String) = (d.decode()?, d.decode()?, d.decode()?);
-                dialogs::ask(wide(t), vec![("Odpowiedź:", wide(x), false)], move |e, r| post!(e, VIEW_PROMPT_CLOSED, v, r.map(|r| Utf16String::from(r[0].as_str()))));
+                let (t, x) = (said(d)?, d.decode::<Utf16String>()?);
+                dialogs::ask(t, vec![("Odpowiedź:", x.to_string_lossy(), false)], move |e, r| reply!(e, to, r.as_ref().map(|r| Utf16String::from(r[0].as_str()))));
             }
-            VIEW_REQUEST_BEFORE_UNLOAD => { let (v, a): (u64, u64) = (d.decode()?, d.decode()?); dialogs::confirm("Opuścić stronę? Niezapisane zmiany przepadną.".into(), dialogs::Kind::Ok, move |e, ok| post!(e, VIEW_ANSWER, v, a, ok)); }
-            VIEW_REQUEST_PASTE_CONFIRMATION => { let (v, a): (u64, u64) = (d.decode()?, d.decode()?); dialogs::confirm("Strona chce odczytać schowek. Pozwolić?".into(), dialogs::Kind::Yes, move |e, ok| post!(e, VIEW_ANSWER, v, a, ok)); }
-            VIEW_REQUEST_EXTERNAL_URL_CONFIRMATION | VIEW_REQUEST_SECURITY_KEY_PROMPT => { let (v, a): (u64, u64) = (d.decode()?, d.decode()?); post!(self, VIEW_ANSWER, v, a, false); }
+            VIEW_REQUEST_BEFORE_UNLOAD => dialogs::confirm("Opuścić stronę? Niezapisane zmiany przepadną.".into(), dialogs::Kind::Ok, move |e, ok| reply!(e, to, ok)),
+            VIEW_REQUEST_PASTE_CONFIRMATION => dialogs::confirm("Strona chce odczytać schowek. Pozwolić?".into(), dialogs::Kind::Yes, move |e, ok| reply!(e, to, ok)),
+            VIEW_REQUEST_EXTERNAL_URL_CONFIRMATION => reply!(self, to, false),
+            VIEW_REQUEST_SECURITY_KEY_PROMPT => reply!(self, to),
             VIEW_REQUEST_PERMISSION => {
-                let (v, a, name, o): (u64, u64, u8, Origin) = (d.decode()?, d.decode()?, d.decode()?, d.decode()?);
+                let (_, name, o): (u64, u8, Origin) = (d.decode()?, d.decode()?, d.decode()?);
                 let what = match name { 0 => "kamera", 1 => "lokalizacja", 2 => "mikrofon", 3 => "powiadomienia", _ => "dodatkowa funkcja przeglądarki" };
                 // 1: pozwól raz, 3: odrzuć bez zapamiętania.
-                dialogs::confirm(format!("Strona {} prosi o uprawnienie: {what}.\n\nPozwolić tym razem?", o.0), dialogs::Kind::No, move |e, ok| post!(e, VIEW_ANSWER_PERMISSION_REQUEST, v, a, if ok { 1u8 } else { 3 }));
+                dialogs::confirm(format!("Strona {} prosi o uprawnienie: {what}.\n\nPozwolić tym razem?", o.0), dialogs::Kind::No, move |e, ok| reply!(e, to, if ok { 1u8 } else { 3 }));
             }
-            VIEW_REQUEST_PASSKEY_CHOICE => { let (v, a): (u64, u64) = (d.decode()?, d.decode()?); post!(self, VIEW_ANSWER_PASSKEY_CHOICE, v, a, None::<u32>); }
-            VIEW_REQUEST_PIN => { let (v, a): (u64, u64) = (d.decode()?, d.decode()?); post!(self, VIEW_ANSWER_PIN, v, a, None::<String>); }
+            VIEW_REQUEST_PASSKEY_CHOICE => reply!(self, to, None::<u32>),
+            VIEW_REQUEST_PIN => reply!(self, to, None::<String>),
             VIEW_REQUEST_AUTHENTICATION => {
-                let (v, a, u): (u64, u64, Url) = (d.decode()?, d.decode()?, d.decode()?);
+                let (_, u): (u64, Url) = (d.decode()?, d.decode()?);
                 let site = url::Url::parse(&u.0).map(|u| u.origin().ascii_serialization()).unwrap_or(u.0);
                 dialogs::ask(format!("Strona {site} prosi o login i hasło."), vec![("Login:", String::new(), false), ("Hasło:", String::new(), true)], move |e, r| {
-                    let password = Utf16String::from(r.as_ref().map_or("", |r| r[1].as_str()));
-                    post!(e, VIEW_AUTHENTICATION_CLOSED, v, a, r.map(|r| Utf16String::from(r[0].as_str())), password);
+                    reply!(e, to, r.as_ref().map(|r| Utf16String::from(r[0].as_str())), Utf16String::from(r.as_ref().map_or("", |r| r[1].as_str())));
                 });
             }
-            VIEW_REQUEST_DATE_PICKER => { let (v, p): (u64, u64) = (d.decode()?, d.decode()?); post!(self, VIEW_DATE_PICKER_CLOSED, v, p, None::<Utf16String>); }
+            VIEW_REQUEST_DATE_PICKER => reply!(self, to, None::<Utf16String>),
             VIEW_REQUEST_COLOR_PICKER => { let (v, p): (u64, u64) = (d.decode()?, d.decode()?); post!(self, VIEW_COLOR_PICKER_UPDATE, v, p, None::<u32>, 1i32); }
-            EXTERNAL_URL_RESOLVE_HANDLER => { let r: u64 = d.decode()?; post!(self, EXTERNAL_URL_HANDLER_RESOLVED, r, None::<u64>, *"", false); }
+            // Udostępnianie ekranu: Majestic nie ma wyboru okna, więc strona dostaje odmowę.
+            VIEW_REQUEST_DISPLAY_CAPTURE_CHOICE => reply!(self, to, None::<u8>),
+            EXTERNAL_URL_RESOLVE_HANDLER => reply!(self, to, None::<u64>, *"", false),
             APP_DISPLAY_ERROR_DIALOG => {
                 let t = text(&d.decode()?);
                 let Some((v, u)) = plain_page(&t) else { emit(json!({"e": "note", "v": 0, "text": t})); return Ok(()) };
@@ -427,11 +450,10 @@ impl Engine {
                 dialogs::confirm(format!("Nie udało się otworzyć strony {host} szyfrowanym połączeniem.\n\nBez szyfrowania inni w sieci mogą podejrzeć albo podmienić to, co przesyłasz. Nie wpisuj tam haseł.\n\nOtworzyć mimo to?"), dialogs::Kind::No, move |_, ok| if ok { emit(json!({"e": "http", "v": v, "url": u})); });
             }
             VIEW_REQUEST_FILE_PICKER => {
-                let (v, p): (u64, u64) = (d.decode()?, d.decode()?);
                 dialogs::pick_file(move |e, f| {
                     let file = f.and_then(|p| Some((p.file_name()?.to_string_lossy().into_owned(), std::fs::File::open(&p).ok()?)));
-                    e.post(server::VIEW_FILE_PICKER_CLOSED, |m| {
-                        m.encode(&v)?; m.encode(&p)?; m.encode_size(file.is_some() as usize)?;
+                    e.reply(to, |m| {
+                        m.encode_size(file.is_some() as usize)?;
                         // Nazwa, plik jako uchwyt (wariant 0) i brak daty zmiany.
                         if let Some((n, f)) = file { m.encode(&Utf16String::from(n.as_str()))?; m.encode(&0u8)?; m.encode_owned(File(unsafe { OwnedDescriptor::from_raw(f.into_raw_handle() as usize, DescriptorKind::Handle) }))?; m.encode(&None::<i64>)?; }
                         Ok(())
@@ -439,13 +461,13 @@ impl Engine {
                 });
             }
             VIEW_REQUEST_SELECT_DROPDOWN => {
-                let (v, r, at, _, l): (u64, u64, Rect, f32, Vec<Select>) = (d.decode()?, d.decode()?, d.decode()?, d.decode()?, d.decode()?);
+                let (_, at, _, l): (u64, Rect, f32, Vec<Select>) = (d.decode()?, d.decode()?, d.decode()?, d.decode()?);
                 // Podpowiedzi do pola tekstowego zabierałyby klawiaturę w trakcie pisania.
-                if matches!(l.first(), None | Some(Select::Hint)) { post!(self, VIEW_SELECT_DROPDOWN_CLOSED, v, r, None::<u32>); return Ok(()); }
-                dialogs::select(at, l, move |e, i| post!(e, VIEW_SELECT_DROPDOWN_CLOSED, v, r, i));
+                if matches!(l.first(), None | Some(Select::Hint)) { reply!(self, to, None::<u32>); return Ok(()); }
+                dialogs::select(at, l, move |e, i| reply!(e, to, i));
             }
             VIEW_REQUEST_CONTEXT_MENU => { let (v, m): (u64, Menu) = (d.decode()?, d.decode()?); dialogs::page_menu(m, move |e, c, m| e.chosen(v, c, m)); }
-            _ => {}
+            _ => self.abandon(to),
         }
         Ok(())
     }
@@ -459,7 +481,8 @@ impl Engine {
             OpenLink => if let Some(u) = link { post!(self, VIEW_OPEN_URL_IN_NEW_TAB, v, u, 1i32); },
             CopyLink => window::set_clipboard(&without_trackers(m.link.as_deref().unwrap_or(""))),
             OpenImage => if let Some(u) = image { post!(self, VIEW_OPEN_URL_IN_NEW_TAB, v, u, 0i32); },
-            SaveImage => if let Some(u) = image { post!(self, VIEW_DOWNLOAD_URL, v, u, false, None::<String>); },
+            // Cel: 1 to obraz. Działanie: 4 to pobranie bez pytania o miejsce.
+            SaveImage => post!(self, VIEW_DO_CONTEXT_MENU_NAVIGATION_ACTION, v, m.id, 1u8, 4u8),
             Undo => post!(self, VIEW_UNDO, v),
             Cut => post!(self, VIEW_CUT_SELECTION, v),
             Copy => post!(self, VIEW_COPY_SELECTION, v),

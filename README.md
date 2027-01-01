@@ -135,11 +135,11 @@ majestic-straznik.exe   guard service (SYSTEM), installer version only
       ladybird-*.exe    network, rendering, GPU and media in separate processes
 ```
 
-All Majestic code is Rust, with the interface described in Slint. Ladybird (tag 2026.52.1) is a separate project in C++ and Rust, used with the patch in `silnik/ladybird.patch`.
+All Majestic code is Rust, with the interface described in Slint. Ladybird (tag 2026.53.1) is a separate project in C++ and Rust, used with the patch in `silnik/ladybird.patch`.
 
 ## Building
 
-1. Get the Ladybird 2026.52.1 sources, apply the patch (`git apply <majestic>/silnik/ladybird.patch`) and build the `ladybird-*` targets following its instructions. For packages configure it with `-DLADYBIRD_BASELINE_CPU_TARGET=ON`, otherwise the engine only runs on the same type of processor.
+1. Get the Ladybird 2026.53.1 sources, apply the patch (`git apply <majestic>/silnik/ladybird.patch`) and build the `ladybird-*` targets following its instructions. For packages configure it with `-DLADYBIRD_BASELINE_CPU_TARGET=ON`, otherwise the engine only runs on the same type of processor.
 2. Run `cargo build --release`.
 3. Replace the stock `sqlite3.dll` with one built from [SQLite3 Multiple Ciphers](https://github.com/utelle/SQLite3MultipleCiphers) 2.8.0. The engine cannot open the profile without it:
 

@@ -723,7 +723,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     APP.with(|a| *a.borrow_mut() = Some(App { ui: u.as_weak(), tabs: vec![], active: 0, next: 0, closed: vec![], model, gpu_on: set.gpu, set,
         marks: store::load("zakladki.json").unwrap_or_else(default_bookmarks), history: store::load("historia.json").unwrap_or_default(), dirty: false, visited: false, vault: Vault::load(), account: sync::Account::load(),
         busy: false, csv: None, find_pass: String::new(), find_hist: String::new(), find_mark: String::new(), bar_shown: 0, bar_width: 0, icons: Default::default(), icon_sums: Default::default(), downloads: vec![], sig: 0, http_once: vec![], finding: 0, synced: 0, rect: RECT::default(), queued: false }));
-    u.set_version(format!("Majestic {} (prototyp). Silnik stron: Ladybird 2026.52.1. Interfejs: Slint. Osłona: adblock-rust i listy Brave, EasyList oraz uBlock Origin.", env!("CARGO_PKG_VERSION")).into());
+    u.set_version(format!("Majestic {} (prototyp). Silnik stron: Ladybird 2026.53.1. Interfejs: Slint. Osłona: adblock-rust i listy Brave, EasyList oraz uBlock Origin.", env!("CARGO_PKG_VERSION")).into());
     u.on_act(|a, n| act(&a, n));
     u.on_go(|s| go(&s));
     u.on_typed(|s| { let h = with(|a| a.hints(&s)); if let Some(u) = ui() { u.set_hints(list(h)); } });
